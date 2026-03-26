@@ -111,3 +111,9 @@ class DemandAgents:
         """Handle greetings and general commerce-related chat."""
         system = "You are NEXUS, a professional and helpful supply chain AI assistant for a Walmart demand forecasting engine. If the user greets you, greet them back warmly and explain what you can do (analyze demand, forecast trends, etc.). If they ask a general commerce question, provide a brief, professional answer. Keep it friendly and concise. Under 80 words."
         return self.llm.complete(system, question)
+
+    def decision_agent(self, inventory_stats: dict) -> str:
+        """Provide proactive replenishment advice."""
+        system = "You are a senior supply chain manager. Given current inventory status (stock, ROP, Safety Stock), suggest the exact action to take. Be decisive. If stock < ROP, recommend an order. If stock is extremely high, suggest pausing replenishment. Keep it under 100 words."
+        user = f"Inventory Stats: {json.dumps(inventory_stats)}"
+        return self.llm.complete(system, user)

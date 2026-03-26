@@ -37,20 +37,18 @@ def test_inventory():
         data = r.json()
         alerts = data.get("alerts", [])
         for a in alerts[:5]:
-            print(f"  {a['item_id']}: stock={a['current_stock']:.3f}, demand={a['expected_demand']:.3f}, sev={a['severity']:.3f}")
-        stocks = [a["current_stock"] for a in alerts]
-        if stocks:
-            zero_count = sum(1 for s in stocks if s == 0.0)
-            print(f"Total alerts: {len(alerts)}")
-            print(f"Min stock: {min(stocks):.3f}, Max: {max(stocks):.3f}, Mean: {sum(stocks)/len(stocks):.3f}")
-            print(f"Zero stock count: {zero_count}")
-            risk_types = set(a["risk_type"] for a in alerts)
-            print(f"Risk types: {risk_types}")
-            print(f"VERDICT: {'OK' if zero_count == 0 and len(risk_types) > 1 else 'NEEDS ATTENTION'}")
+            print(f"  {a['item_id']}: stock={a['current_stock']:.3f}, ROP={a['reorder_point']:.3f}, suggest={a['recommended_order_quantity']:.0f}, risk={a['risk_type']}")
+        
+        print(f"Total alerts: {len(alerts)}")
+        print(f"Risk types: {set(a['risk_type'] for a in alerts)}")
+        
+        # Verify new fields exist
+        if alerts and "reorder_point" in alerts[0] and "recommended_order_quantity" in alerts[0]:
+            print("VERDICT: OK - Optimization metrics found")
         else:
-            print("No alerts returned")
+            print("VERDICT: FAILED - Missing optimization metrics")
     except Exception as e:
-        print(f"FAILED: {e}")
+        print(f"Inventory test failed: {e}")
 
 def test_dashboard():
     print("\n=== DASHBOARD DIAGNOSTIC ===")

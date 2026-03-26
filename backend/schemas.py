@@ -49,16 +49,22 @@ class ForecastResponse(BaseModel):
 
 
 class InventoryAlert(BaseModel):
-    """Inventory risk alert for a SKU-store pair."""
+    """Inventory risk alert for a SKU-store pair with optimization metrics."""
     item_id: str
     store_id: str
     current_stock: float
     expected_demand: float
-    risk_type: Literal["stockout", "overstock"]
+    risk_type: Literal["stockout", "overstock", "healthy"]
     severity: float
     last_sale_date: str
     category: str
     department: str
+    
+    # Optimization Metrics
+    reorder_point: float = 0.0
+    safety_stock: float = 0.0
+    recommended_order_quantity: float = 0.0
+    days_of_stock_remaining: int = 0
 
 
 class InventoryAlertsResponse(BaseModel):
@@ -197,6 +203,7 @@ class PortfolioStats(BaseModel):
     stockout_risk_count: int
     overstock_risk_count: int
     healthy_count: int
+    drifting_count: int = 0
 
 class DashboardSummaryResponse(BaseModel):
     generated_at: str
@@ -247,3 +254,5 @@ class WhatIfResponse(BaseModel):
     scenarios_applied: list[str]
     ai_explanation: str
     recommendation: str
+    optimal_price: float = 0.0
+    elasticity_score: float = 0.0

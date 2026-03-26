@@ -149,7 +149,8 @@ async def get_dashboard_metrics(request: Request) -> DashboardSummaryResponse:
             total_skus=total_skus,
             stockout_risk_count=stockout_count,
             overstock_risk_count=overstock_count,
-            healthy_count=healthy_count
+            healthy_count=healthy_count,
+            drifting_count=drifting_count
         )
     )
 

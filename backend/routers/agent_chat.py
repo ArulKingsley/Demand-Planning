@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pandas as pd
+import polars as pl
 from fastapi import APIRouter, Request, HTTPException
 
 from backend.runtime import ensure_master_df
@@ -72,6 +73,35 @@ async def agent_chat_endpoint(payload: AgentChatRequest, request: Request) -> Ag
             else:
                 answer = f"No data found for {item_id} in {store_id}."
             agent_used = "forecast_explainer"
+        elif any(k in message for k in ["inventory", "stock", "reorder", "replenish", "optimize"]):
+            # Inventory optimization agent
+            item_id = payload.item_id or "FOODS_1_001"
+            store_id = payload.store_id or "CA_1"
+            
+            # Get latest inventory context
+            df_sku = master.filter((pl.col("item_id") == item_id) & (pl.col("store_id") == store_id))
+            if len(df_sku) > 0:
+                recent_sales = df_sku.tail(28)["units_sold"].to_list()
+                current_stock = sum(recent_sales[-7:]) / 7
+                avg_demand = sum(recent_sales) / 28
+                std_dev = pd.Series(recent_sales).std() or 0.1
+                
+                # Mock ROP/SafetyStock logic for agent context
+                safety_stock = 1.65 * std_dev * 2.64 # sqrt(7)
+                reorder_point = (avg_demand * 7) + safety_stock
+                
+                stats = {
+                    "item_id": item_id,
+                    "store_id": store_id,
+                    "current_stock": round(current_stock, 2),
+                    "reorder_point": round(reorder_point, 2),
+                    "safety_stock": round(safety_stock, 2),
+                    "avg_demand": round(avg_demand, 2)
+                }
+                answer = agents.decision_agent(inventory_stats=stats)
+            else:
+                answer = f"No inventory data found for {item_id} in {store_id}."
+            agent_used = "decision_agent"
         elif any(k in message for k in ["data", "stats", "summary", "pattern", "sales", "history", "analytics", "analyze"]):
             # EDA agent for specific data analysis requests
             item_id = payload.item_id or "FOODS_1_001"

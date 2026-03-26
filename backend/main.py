@@ -76,7 +76,21 @@ app.include_router(whatif.router)
 
 @app.get("/health")
 async def health_check():
-    return {"status": "healthy", "service": "demand-forecasting-backend"}
+    return {"status": "healthy", "timestamp": datetime.now().isoformat()}
+
+@app.post("/admin/retrain")
+async def trigger_retrain():
+    """Trigger background model retraining (Simulator)."""
+    import subprocess
+    import os
+    try:
+        # In a real system, this would be a Celery task or Ray job.
+        # Here we trigger the training script in the background.
+        script_path = os.path.join(os.getcwd(), "scripts", "train_model.py")
+        subprocess.Popen(["python", script_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"status": "retraining_started", "message": "Global model update initiated in background."}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
 
 
 if __name__ == "__main__":

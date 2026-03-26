@@ -150,7 +150,13 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
     total_scen = sum(scenario_preds)
     growth = ((total_scen / total_base) - 1.0) * 100 if total_base > 0 else 0.0
 
-    # 4. Generate recommendation
+    # 4. Price Optimization (Level 3 Upgrade)
+    from backend.runtime import estimate_elasticity, find_optimal_price
+    hist_prices = sku_data["sell_price"].to_list() if "sell_price" in sku_data.columns else [old_price] * len(historical_sales)
+    elasticity = estimate_elasticity(hist_prices, historical_sales)
+    opt_price = find_optimal_price(old_price, float(np.mean(historical_sales[-28:])), elasticity)
+
+    # 5. Generate recommendation
     if growth > 5:
         recommendation = "stock_up"
     elif growth < -5:
@@ -158,15 +164,14 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
     else:
         recommendation = "hold"
 
-    # 5. AI Explanation
+    # 6. AI Explanation
     scenario_types = [s.type for s in payload.scenarios]
     ai_explanation = (
         f"Under the {', '.join(scenario_types)} scenario(s), total demand is projected to change by "
         f"{growth:.1f}% over the {payload.horizon}-day horizon. "
         f"Baseline total: {total_base:.0f} units, Scenario total: {total_scen:.0f} units. "
-        f"{'Price reduction drives demand increase through elasticity effects. ' if 'price_change' in scenario_types else ''}"
-        f"{'Promotional uplift of ~30% applied. ' if 'promotion' in scenario_types else ''}"
-        f"{'Extreme weather reduces foot traffic by ~30%. ' if 'extreme_weather' in scenario_types else ''}"
+        f"Estimated Price Elasticity: {elasticity:.2f}. "
+        f"{'Price optimization suggests target: $' + f'{opt_price:.2f}' if 'price_change' in scenario_types else ''} "
         f"Recommendation: {recommendation.upper().replace('_', ' ')}."
     )
 
@@ -187,5 +192,7 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
         total_scenario_units=total_scen,
         scenarios_applied=scenario_types,
         ai_explanation=ai_explanation,
-        recommendation=recommendation
+        recommendation=recommendation,
+        optimal_price=round(opt_price, 2),
+        elasticity_score=round(elasticity, 2)
     )

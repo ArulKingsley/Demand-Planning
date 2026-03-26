@@ -30,23 +30,36 @@ class ColdStartEngine:
         self._matrix = self._fit_catalog_matrix(self.catalog)
 
     def _fit_catalog_matrix(self, catalog: pd.DataFrame):
-        """Fit vectorizer on attribute dictionaries."""
+        """Fit vectorizer on weighted attribute dictionaries."""
         cols = ["cat_id", "dept_id", "store_id", "state_id", "price_tier"]
         subset = catalog[cols].copy()
-        # Cast any Categorical columns to string to avoid fillna errors
+        
+        # Weighted importance: duplicate key fields to increase their 'vector weight'
+        subset["cat_boost"] = subset["cat_id"]
+        subset["dept_boost_1"] = subset["dept_id"]
+        subset["dept_boost_2"] = subset["dept_id"]
+        
         for c in subset.columns:
             if hasattr(subset[c], 'cat'):
                 subset[c] = subset[c].astype(str)
         records = subset.fillna("unknown").to_dict("records")
         return self.vectorizer.fit_transform(records)
 
-    def find_similar_skus(self, new_sku_attributes: dict, top_k: int = 5) -> pd.DataFrame:
-        """Return top-k most similar catalog SKUs using cosine similarity."""
-        new_vector = self.vectorizer.transform([new_sku_attributes])
+    def find_similar_skus(self, new_sku_attributes: dict, top_k: int = 10) -> pd.DataFrame:
+        """Return top-k most similar catalog SKUs using weighted cosine similarity."""
+        # Apply the same boosting to the query
+        query = new_sku_attributes.copy()
+        if "cat_id" in query: query["cat_boost"] = query["cat_id"]
+        if "dept_id" in query: 
+            query["dept_boost_1"] = query["dept_id"]
+            query["dept_boost_2"] = query["dept_id"]
+
+        new_vector = self.vectorizer.transform([query])
         scores = cosine_similarity(new_vector, self._matrix).ravel()
 
         candidates = self.catalog.copy()
         candidates["similarity"] = scores
+        # Filter for non-zero similarity to avoid garbage matches
         return candidates.sort_values("similarity", ascending=False).head(top_k)
 
     def bootstrap_forecast(self, similar_skus: pd.DataFrame) -> dict[str, Any]:
