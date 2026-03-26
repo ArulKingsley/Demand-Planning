@@ -1,0 +1,92 @@
+﻿"""AI chat endpoint router with intelligent routing."""
+
+from __future__ import annotations
+
+import pandas as pd
+from fastapi import APIRouter, Request, HTTPException
+
+from backend.runtime import ensure_master_df
+from backend.schemas import AgentChatRequest, AgentChatResponse
+from src.ai_agents import DemandAgents
+
+
+router = APIRouter(prefix="/agent-chat", tags=["agent-chat"])
+
+
+@router.post("", response_model=AgentChatResponse)
+@router.post("/", response_model=AgentChatResponse)
+async def agent_chat_endpoint(payload: AgentChatRequest, request: Request) -> AgentChatResponse:
+    """Route free-text questions to the most relevant demand-planning agent."""
+    master = ensure_master_df(request)
+    if master is None:
+        raise HTTPException(status_code=500, detail="Master dataframe not loaded.")
+    
+    # Support both 'question' (frontend sends this) and 'message' fields
+    user_message = (payload.question or payload.message or "").strip()
+    if not user_message:
+        return AgentChatResponse(
+            response="Please provide a question.", agent_used="system",
+            agent="system", answer="Please provide a question."
+        )
+    
+    agents = DemandAgents()
+    message = user_message.lower()
+    
+    try:
+        # 1. Routing Logic
+        if any(k in message for k in ["cold", "new", "launch", "similar"]):
+            # ... (cold start logic as before)
+            catalog = (
+                master.to_pandas()
+                .groupby(["item_id", "cat_id", "dept_id", "store_id", "state_id"], as_index=False)
+                .agg(avg_weekly_sales=("units_sold", "mean"), sell_price=("sell_price", "mean"))
+                .fillna(0.0)
+            )
+            query_attr = {
+                "cat_id": "FOODS", "dept_id": "FOODS_1",
+                "store_id": "CA_1", "state_id": "CA",
+                "sell_price": catalog["sell_price"].median()
+            }
+            answer = agents.cold_start_agent(
+                attributes=query_attr,
+                similar_skus=catalog.head(5)[["item_id", "avg_weekly_sales"]].to_dict(orient="records")
+            )
+            agent_used = "cold_start"
+        elif any(k in message for k in ["explain", "forecast", "predict", "why", "demand", "trend", "future"]):
+            # ... (forecast logic as before)
+            item_id = payload.item_id or "FOODS_1_001"
+            store_id = payload.store_id or "CA_1"
+            import polars as pl
+            sku = master.filter((pl.col("item_id") == item_id) & (pl.col("store_id") == store_id)).sort("date")
+            if len(sku) > 0:
+                recent = sku.tail(28)
+                stats = {
+                    "item_id": item_id, "store_id": store_id,
+                    "mean_sales_28d": float(recent["units_sold"].mean()),
+                    "std_sales_28d": float(recent["units_sold"].std()),
+                    "min_sales_28d": float(recent["units_sold"].min()),
+                    "max_sales_28d": float(recent["units_sold"].max()),
+                    "total_rows": len(sku),
+                }
+                answer = agents.forecast_explainer(forecast_dict=stats)
+            else:
+                answer = f"No data found for {item_id} in {store_id}."
+            agent_used = "forecast_explainer"
+        elif any(k in message for k in ["data", "stats", "summary", "pattern", "sales", "history", "analytics", "analyze"]):
+            # EDA agent for specific data analysis requests
+            item_id = payload.item_id or "FOODS_1_001"
+            store_id = payload.store_id or "CA_1"
+            answer = agents.eda_agent(item_id=item_id, store_id=store_id, df=master)
+            agent_used = "eda"
+        else:
+            # Fallback: Conversational Agent for greetings and general chat
+            answer = agents.conversational_agent(question=user_message)
+            agent_used = "conversational"
+    except Exception as e:
+        answer = f"Agent error: {str(e)}. The AI service may be temporarily unavailable."
+        agent_used = "error_handler"
+    
+    return AgentChatResponse(
+        response=answer, agent_used=agent_used, sources=[],
+        agent=agent_used, answer=answer
+    )

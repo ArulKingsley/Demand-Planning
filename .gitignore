@@ -1,0 +1,44 @@
+﻿# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Environment — NEVER commit real keys
+.env
+
+# M5 dataset — too large for git (450MB+)
+data/
+*.csv
+*.parquet
+
+# Jupyter
+.ipynb_checkpoints/
+
+# MLflow
+mlruns/
+mlartifacts/
+
+# Node / React
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDEs
+.vscode/
+.idea/
+
+# Misc caches
+.npm-cache/
+.pip-cache/
+.tmp/
+.mypy_cache/
+ruff_cache/

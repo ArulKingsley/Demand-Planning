@@ -1,0 +1,41 @@
+# Core data
+polars
+duckdb
+pandas
+
+# ML
+lightgbm
+scikit-learn
+shap
+
+# Prophet — requires Python <=3.12; skip on 3.13+
+# pip install prophet  (install separately if on Python 3.11/3.12)
+
+# Experiment tracking
+mlflow
+
+# Backend
+fastapi
+uvicorn[standard]
+pydantic
+redis
+httpx
+
+# LLM providers
+groq
+google-generativeai
+
+# Environment
+python-dotenv
+
+# Jupyter & visualization
+jupyter
+matplotlib
+seaborn
+
+# Testing
+pytest
+pytest-asyncio
+
+# Holidays (offline, no API key)
+holidays

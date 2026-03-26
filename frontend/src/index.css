@@ -1,0 +1,68 @@
+@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&family=Caveat:wght@700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    /* The exact Buttermax bright yellow */
+    @apply bg-[#FFC900] text-black antialiased overflow-hidden selection:bg-black selection:text-[#FFC900];
+    font-family: 'Outfit', sans-serif;
+    cursor: none;
+  }
+
+  button,
+  input,
+  a {
+    cursor: none !important;
+  }
+}
+
+/* Base noise texture overlay to keep it feeling premium */
+.bg-noise {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 50;
+  opacity: 0.08;
+  /* slightly stronger noise for the yellow */
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)'/%3E%3C/svg%3E");
+  mix-blend-mode: multiply;
+}
+
+/* Brutalist Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+::-webkit-scrollbar-track {
+  @apply bg-white border-l-4 border-black;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply bg-black border-l-4 border-black;
+}
+
+@layer utilities {
+  .brutalist-card {
+    @apply bg-white border-4 border-black rounded-2xl shadow-[8px_8px_0px_0px_#000] transition-transform duration-300;
+  }
+
+  .brutalist-button {
+    @apply border-2 border-black rounded-full px-6 py-2 uppercase font-black text-sm text-black bg-transparent hover:bg-black hover:text-[#FFC900] transition-colors focus:outline-none focus:ring-4 focus:ring-black/20;
+  }
+
+  .brutalist-input {
+    @apply bg-white border-4 border-black rounded-xl px-4 py-3 font-bold text-black outline-none focus:shadow-[4px_4px_0px_0px_#000] hover:shadow-[4px_4px_0px_0px_#000] transition-shadow placeholder:text-black/40;
+  }
+
+  /* The cursive accent font for the 'max' part of Buttermax */
+  .font-script {
+    font-family: 'Caveat', cursive;
+  }
+}
