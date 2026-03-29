@@ -1,9 +1,25 @@
 {
-  "wrmsse_score": 0.826465989455468,
-  "train_rows": 2384318,
-  "val_rows": 85372,
-  "n_skus": 20,
-  "n_prophet_models": 20,
-  "trained_at": "2026-03-26T16:46:11.956236",
-  "dev_mode": true
+  "trained_at": "2026-03-28T20:38:54.038382",
+  "dataset": "rossmann-store-sales",
+  "split_date": "2015-07-01",
+  "train_rows": 782930,
+  "test_rows": 30188,
+  "stores_covered": 1115,
+  "best_model": "LightGBM",
+  "lgbm_metrics": {
+    "model": "LightGBM",
+    "RMSE": 928.68,
+    "MAE": 673.52,
+    "MAPE": 10.3,
+    "RMSPE": 14.87
+  },
+  "xgb_metrics": {
+    "model": "XGBoost",
+    "RMSE": 943.42,
+    "MAE": 683.89,
+    "MAPE": 10.49,
+    "RMSPE": 15.21
+  },
+  "prophet_ok": 1115,
+  "prophet_failed": 0
 }

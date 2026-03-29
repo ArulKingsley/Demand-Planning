@@ -26,9 +26,21 @@ def _load_fast_master_df(data_dir: str, max_rows: int = DEFAULT_FAST_ROWS):
     if not long_path.exists() or not calendar_path.exists() or not prices_path.exists():
         return None
 
-    sales_lf = pl.scan_csv(long_path).limit(max_rows)
+    sales_scan = pl.scan_csv(long_path)
     # Ensure backward compatibility with existing cache files
-    cols = pl.scan_csv(long_path).limit(0).collect().columns
+    cols = sales_scan.limit(0).collect().columns
+    if "d" in cols:
+        # Keep the latest rows across all item-store pairs for fresher online snapshots.
+        sales_lf = (
+            sales_scan
+            .with_columns(pl.col("d").str.replace("d_", "").cast(pl.Int32).alias("_d_num"))
+            .sort("_d_num", descending=True)
+            .limit(max_rows)
+            .drop("_d_num")
+        )
+    else:
+        sales_lf = sales_scan.limit(max_rows)
+
     if "sales" in cols and "units_sold" not in cols:
         sales_lf = sales_lf.rename({"sales": "units_sold"})
     

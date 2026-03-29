@@ -11,6 +11,18 @@ export type ForecastResponse = {
   horizon: number;
   points: ForecastPoint[];
   feature_importances: Record<string, number>;
+  wrmsse_score?: number;
+  /** 0–1 score from relative forecast band width (narrower = higher) */
+  calibration_coverage?: number;
+};
+
+export type ForecastOptionsItem = {
+  item_id: string;
+  stores: string[];
+};
+
+export type ForecastOptionsResponse = {
+  items: ForecastOptionsItem[];
 };
 
 export type InventoryAlert = {
@@ -18,8 +30,11 @@ export type InventoryAlert = {
   store_id: string;
   current_stock: number;
   expected_demand: number;
-  risk_type: "stockout" | "overstock";
+  risk_type: "stockout" | "overstock" | "healthy";
   severity: number;
+  reorder_point: number;
+  safety_stock: number;
+  recommended_order_quantity: number;
 };
 
 export type SummaryItem = {
@@ -34,6 +49,14 @@ export type ExecutiveSummaryResponse = {
   risk_count: number;
   category_distribution: Record<string, number>;
   update_date: string;
+  this_month_label?: string;
+  last_month_label?: string;
+  monthly_category_comparison?: Array<{
+    cat_id: string;
+    this_month_units: number;
+    last_month_units: number;
+  }>;
+  drifting_skus?: string[];
 };
 
 
@@ -45,13 +68,16 @@ export type ColdStartResponse = {
 };
 
 export type DriversResponse = {
-  item_id: string;
+  item_id?: string;
+  cat_id?: string;
+  store_id?: string;
   drivers: { feature: string; value: number }[];
 };
 
 export type AgentChatResponse = {
   agent: string;
   answer: string;
+  resolved_intent?: string;
 };
 
 const API_BASE_URL = "http://127.0.0.1:8000";
@@ -70,11 +96,56 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+export type WhatIfScenario = {
+  type: string;
+  params: Record<string, number>;
+};
+
+export type WhatIfResponse = {
+  item_id?: string;
+  cat_id?: string;
+  store_id: string;
+  dates: string[];
+  baseline: {
+    predicted: number[];
+  };
+  scenario: {
+    predicted: number[];
+    upper_bound: number[];
+    lower_bound: number[];
+    externally_adjusted_days: number[];
+  };
+  difference: number[];
+  total_demand_change_pct: number;
+  total_baseline_units: number;
+  total_scenario_units: number;
+  scenarios_applied: string[];
+  ai_explanation: string;
+  recommendation: string;
+  optimal_price?: number;
+  elasticity_score?: number;
+};
+
 export const apiClient = {
+  forecastOptions: (): Promise<ForecastOptionsResponse> =>
+    request<ForecastOptionsResponse>("/forecast/options"),
+
   forecast: (itemId: string, storeId: string, horizon = 28): Promise<ForecastResponse> =>
     request<ForecastResponse>("/forecast", {
       method: "POST",
       body: JSON.stringify({ item_id: itemId, store_id: storeId, horizon }),
+    }),
+
+  whatIf: (itemId: string, storeId: string, horizon: number, scenarios: WhatIfScenario[]): Promise<WhatIfResponse> =>
+    request<WhatIfResponse>("/what-if", {
+      method: "POST",
+      body: JSON.stringify({ item_id: itemId, store_id: storeId, horizon, scenarios }),
+    }),
+
+  whatIfCategory: (catId: string, storeId: string, horizon: number, scenarios: WhatIfScenario[]): Promise<WhatIfResponse> =>
+    request<WhatIfResponse>("/what-if", {
+      method: "POST",
+      body: JSON.stringify({ cat_id: catId, store_id: storeId, horizon, scenarios }),
     }),
 
   inventoryAlerts: (): Promise<{ alerts: InventoryAlert[] }> => request<{ alerts: InventoryAlert[] }>("/inventory/alerts"),
@@ -86,16 +157,25 @@ export const apiClient = {
     }),
 
 
-  drivers: (itemId: string): Promise<DriversResponse> => request<DriversResponse>(`/drivers/${itemId}`),
+  drivers: (catId: string, storeId?: string): Promise<DriversResponse> =>
+    request<DriversResponse>(`/drivers/category/${catId}${storeId ? `?store_id=${encodeURIComponent(storeId)}` : ""}`),
 
   agentChat: (
     question: string,
     itemId?: string,
     storeId?: string,
+    history?: Array<{ role: "user" | "assistant"; content: string }>,
+    activeIntent?: string,
   ): Promise<AgentChatResponse> =>
     request<AgentChatResponse>("/agent-chat", {
       method: "POST",
-      body: JSON.stringify({ question, item_id: itemId, store_id: storeId }),
+      body: JSON.stringify({
+        question,
+        item_id: itemId,
+        store_id: storeId,
+        history: (history ?? []).slice(-5),
+        active_intent: activeIntent ?? "",
+      }),
     }),
 
   executiveSummary: (): Promise<ExecutiveSummaryResponse> => request<ExecutiveSummaryResponse>("/dashboard/summary"),

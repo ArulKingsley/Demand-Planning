@@ -1,12 +1,12 @@
 ﻿import { useState } from "react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { apiClient } from "../api/client";
+import { formatCatName, formatDeptName, formatStoreName } from "../utils/formatters";
 
 export function ColdStartTab(): JSX.Element {
   const [catId, setCatId] = useState("FOODS");
   const [deptId, setDeptId] = useState("FOODS_1");
   const [storeId, setStoreId] = useState("CA_1");
-  const [stateId, setStateId] = useState("CA");
   const [priceTier, setPriceTier] = useState("mid");
   const [launchDate, setLaunchDate] = useState(new Date().toISOString().split('T')[0]);
   const [result, setResult] = useState<{ estimate: number; confidence_range: number[]; explanation: string } | null>(null);
@@ -15,8 +15,9 @@ export function ColdStartTab(): JSX.Element {
   async function submit(): Promise<void> {
     setLoading(true);
     try {
+      const derivedState = storeId.split("_")[0] || "CA";
       const response = await apiClient.coldStart(
-        { cat_id: catId, dept_id: deptId, store_id: storeId, state_id: stateId, price_tier: priceTier },
+        { cat_id: catId, dept_id: deptId, store_id: storeId, state_id: derivedState, price_tier: priceTier },
         launchDate
       );
       setResult(response);
@@ -45,27 +46,22 @@ export function ColdStartTab(): JSX.Element {
 
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 bg-white border-4 border-black shadow-[8px_8px_0px_0px_rgba(0,0,0,1)] p-6">
         <select value={catId} onChange={(e) => setCatId(e.target.value)} className="brutalist-input appearance-none cursor-pointer bg-white bg-[url('data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cpath%20d%3D%22M7%2010l5%205%205-5%22%20stroke%3D%22%23000%22%20stroke-width%3D%223%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E')] bg-no-repeat bg-[position:calc(100%-12px)_center]">
-          <option value="FOODS">FOODS</option>
-          <option value="HOBBIES">HOBBIES</option>
-          <option value="HOUSEHOLD">HOUSEHOLD</option>
+          <option value="FOODS">{formatCatName("FOODS")}</option>
+          <option value="HOBBIES">{formatCatName("HOBBIES")}</option>
+          <option value="HOUSEHOLD">{formatCatName("HOUSEHOLD")}</option>
         </select>
         <select value={deptId} onChange={(e) => setDeptId(e.target.value)} className="brutalist-input appearance-none cursor-pointer bg-white bg-[url('data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cpath%20d%3D%22M7%2010l5%205%205-5%22%20stroke%3D%22%23000%22%20stroke-width%3D%223%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E')] bg-no-repeat bg-[position:calc(100%-12px)_center]">
-          <option value="FOODS_1">FOODS_1</option>
-          <option value="FOODS_2">FOODS_2</option>
-          <option value="FOODS_3">FOODS_3</option>
-          <option value="HOBBIES_1">HOBBIES_1</option>
-          <option value="HOUSEHOLD_1">HOUSEHOLD_1</option>
+          <option value="FOODS_1">{formatDeptName("FOODS_1")}</option>
+          <option value="FOODS_2">{formatDeptName("FOODS_2")}</option>
+          <option value="FOODS_3">{formatDeptName("FOODS_3")}</option>
+          <option value="HOBBIES_1">{formatDeptName("HOBBIES_1")}</option>
+          <option value="HOUSEHOLD_1">{formatDeptName("HOUSEHOLD_1")}</option>
         </select>
         <select value={storeId} onChange={(e) => setStoreId(e.target.value)} className="brutalist-input appearance-none cursor-pointer bg-white bg-[url('data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cpath%20d%3D%22M7%2010l5%205%205-5%22%20stroke%3D%22%23000%22%20stroke-width%3D%223%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E')] bg-no-repeat bg-[position:calc(100%-12px)_center]">
-          <option value="CA_1">CA_1</option>
-          <option value="CA_2">CA_2</option>
-          <option value="TX_1">TX_1</option>
-          <option value="WI_1">WI_1</option>
-        </select>
-        <select value={stateId} onChange={(e) => setStateId(e.target.value)} className="brutalist-input appearance-none cursor-pointer bg-white bg-[url('data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cpath%20d%3D%22M7%2010l5%205%205-5%22%20stroke%3D%22%23000%22%20stroke-width%3D%223%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E')] bg-no-repeat bg-[position:calc(100%-12px)_center]">
-          <option value="CA">CA</option>
-          <option value="TX">TX</option>
-          <option value="WI">WI</option>
+          <option value="CA_1">{formatStoreName("CA_1")}</option>
+          <option value="CA_2">{formatStoreName("CA_2")}</option>
+          <option value="TX_1">{formatStoreName("TX_1")}</option>
+          <option value="WI_1">{formatStoreName("WI_1")}</option>
         </select>
         <select value={priceTier} onChange={(e) => setPriceTier(e.target.value)} className="brutalist-input appearance-none cursor-pointer bg-white bg-[url('data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2224%22%20height%3D%2224%22%20viewBox%3D%220%200%2024%2024%22%20fill%3D%22none%22%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Cpath%20d%3D%22M7%2010l5%205%205-5%22%20stroke%3D%22%23000%22%20stroke-width%3D%223%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3C%2Fsvg%3E')] bg-no-repeat bg-[position:calc(100%-12px)_center]">
           <option value="low">Budget Tier</option>

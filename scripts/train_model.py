@@ -1,90 +1,163 @@
 """Master training script for the Demand Forecasting System."""
 
-import os
+from __future__ import annotations
+
 import json
-import time
+import os
+import sys
+from datetime import date, datetime
 from pathlib import Path
-from datetime import datetime
 
-import polars as pl
-import lightgbm as lgb
-from prophet import Prophet
 import joblib
+import lightgbm as lgb
+import pandas as pd
+import polars as pl
 from dotenv import load_dotenv
+from joblib import Parallel, delayed
+from prophet import Prophet
+from prophet.serialize import model_to_json
+from sklearn.metrics import mean_absolute_error
+from xgboost import XGBRegressor
 
-load_dotenv()
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.data_loader import load_m5
 from src.feature_engineer import engineer_features, get_feature_columns
+from src.sampling import coverage_counts, sample_representative_rows
+
+load_dotenv()
 
 
-def train_models():
+def _train_single_prophet(item: str, store: str, sku_data: pd.DataFrame, out_dir: Path) -> tuple[str, str, bool, str | None]:
+    """Train one Prophet model and return status tuple."""
+    try:
+        prophet_df = sku_data[["date", "units_sold"]].rename(columns={"date": "ds", "units_sold": "y"}).dropna()
+        if len(prophet_df) < 20:
+            return item, store, False, "insufficient_history"
+
+        model = Prophet(
+            yearly_seasonality=True,
+            weekly_seasonality=True,
+            daily_seasonality=False,
+            seasonality_mode="multiplicative",
+            changepoint_prior_scale=0.05,
+            uncertainty_samples=0,
+        )
+        model.add_country_holidays(country_name="US")
+        model.fit(prophet_df)
+        (out_dir / f"{item}_{store}.json").write_text(model_to_json(model), encoding="utf-8")
+        return item, store, True, None
+    except Exception as exc:
+        return item, store, False, str(exc)
+
+
+def load_m5_from_long(data_dir: str) -> pl.DataFrame:
+    """Load M5 from pre-melted sales_long_tmp.csv to minimize memory usage."""
+    base_dir = Path(data_dir).expanduser().resolve()
+    long_path = base_dir / "sales_long_tmp.csv"
+    calendar_path = base_dir / "calendar.csv"
+    prices_path = base_dir / "sell_prices.csv"
+    
+    if not long_path.exists():
+        raise FileNotFoundError(f"sales_long_tmp.csv not found at {long_path}")
+    
+    # Load long format sales with limited columns for memory efficiency
+    sales_lf = pl.scan_csv(str(long_path)).select(["item_id", "store_id", "d", "sales", "dept_id", "cat_id", "state_id", "id"]).rename({"sales": "units_sold"})
+    calendar_lf = pl.scan_csv(str(calendar_path)).with_columns(
+        pl.col("date").str.strptime(pl.Date, "%Y-%m-%d", strict=False),
+        pl.col("event_name_1").is_not_null().alias("has_event_1"),
+        pl.col("event_name_2").is_not_null().alias("has_event_2"),
+    )
+    prices_lf = pl.scan_csv(str(prices_path))
+    
+    # Join lazily
+    joined = (
+        sales_lf.join(calendar_lf, on="d", how="left")
+        .join(prices_lf, on=["store_id", "item_id", "wm_yr_wk"], how="left")
+        .with_columns(
+            pl.when(pl.col("state_id") == "CA")
+            .then(pl.col("snap_CA"))
+            .when(pl.col("state_id") == "TX")
+            .then(pl.col("snap_TX"))
+            .when(pl.col("state_id") == "WI")
+            .then(pl.col("snap_WI"))
+            .otherwise(0)
+            .cast(pl.Int8)
+            .alias("snap_flag"),
+            (pl.col("has_event_1") | pl.col("has_event_2")).cast(pl.Int8).alias("is_holiday_or_event"),
+        )
+    )
+    
+    # Collect with streaming to minimize peak memory
+    return joined.collect(engine="streaming")
+
+
+def train_models() -> None:
     """Execute the full model training pipeline and serialize assets."""
     print("========================================")
     print("STARTING MODEL TRAINING PIPELINE")
     print("========================================")
 
-    # 1. Load Data
-    data_dir = os.getenv("M5_DATA_DIR", "./data/m5")
-    print(f"Loading master dataframe from {data_dir}...")
-    df = load_m5(data_dir)
+    data_dir = os.getenv("M5_DATA_DIR", "../m5-forecasting-accuracy/data/raw")
+    print(f"Loading master dataframe from pre-melted long format...")
+    raw_df = load_m5_from_long(data_dir)
+    raw_cov = coverage_counts(raw_df)
+    print(
+        "Raw coverage -> "
+        f"pairs={raw_cov['unique_pairs']}, items={raw_cov['unique_items']}, stores={raw_cov['unique_stores']}, rows={raw_cov['rows']}"
+    )
 
-    # 2. Engineer Features
+    sampled_df = sample_representative_rows(raw_df, max_rows_per_pair=365)
+    sampled_cov = coverage_counts(sampled_df)
+    print(
+        "Sampled coverage -> "
+        f"pairs={sampled_cov['unique_pairs']}, items={sampled_cov['unique_items']}, stores={sampled_cov['unique_stores']}, rows={sampled_cov['rows']}"
+    )
+
     print("Engineering feature matrix...")
-    df = engineer_features(df)
-    
-    # Aggressive memory cleanup: drop columns not needed for training or identification
-    features = get_feature_columns()
-    keep_cols = list(set(features + ["target", "date", "item_id", "store_id", "units_sold"]))
-    df = df.select(keep_cols)
-    
-    # Drop rows where target is null (the shifted prediction rows)
-    # The last 28 days (2016-03-28 to 2016-04-24) have no targets but have units_sold.
-    # We use them as the prediction rows (test set).
-    train_val_df = df.filter(pl.col("target").is_not_null())
-    
-    print(f"Post-optimization feature matrix size: {df.estimated_size() / 1e6:.2f} MB")
-    print(f"Number of rows: {len(df)}")
+    feature_df = engineer_features(sampled_df)
+    feat_cov = coverage_counts(feature_df)
+    print(
+        "Feature coverage -> "
+        f"pairs={feat_cov['unique_pairs']}, items={feat_cov['unique_items']}, stores={feat_cov['unique_stores']}, rows={feat_cov['rows']}"
+    )
 
-    # 3. Split: 
-    # Since data ends 2016-04-24 and we shift -28, last valid target is 2016-03-27.
-    # Training: everything before the last 28 days of valid targets.
-    # Validation: the last 28 days of valid targets (2016-02-29 to 2016-03-27).
-    print("Splitting train and validation sets (using Polars)...")
-    from datetime import date
-    train_end = date(2016, 2, 28)
-    val_start = date(2016, 2, 29)
-    val_end = date(2016, 3, 27)
-    
-    train_pl = train_val_df.filter(pl.col("date") <= train_end)
-    val_pl = train_val_df.filter((pl.col("date") >= val_start) & (pl.col("date") <= val_end))
+    feature_cols = get_feature_columns()
+    keep_cols = sorted(set(feature_cols + ["target", "date", "item_id", "store_id", "units_sold"]))
+    feature_df = feature_df.select([c for c in keep_cols if c in feature_df.columns])
 
+    train_val_df = feature_df.filter(pl.col("target").is_not_null())
+    
+    # Use 80/20 split on dates to account for -28 day target shift
+    date_stats = train_val_df.select([
+        pl.col("date").min().alias("min_date"),
+        pl.col("date").max().alias("max_date")
+    ]).to_pandas().iloc[0]
+    min_date_val = date_stats["min_date"]
+    max_date_val = date_stats["max_date"]
+    
+    # Calculate 80/20 split date
+    date_diff = (max_date_val - min_date_val).days
+    split_date = min_date_val + pd.Timedelta(days=int(date_diff * 0.8))
+    
+    train_pl = train_val_df.filter(pl.col("date") <= split_date)
+    val_pl = train_val_df.filter(pl.col("date") > split_date)
     print(f"Train PL size: {train_pl.estimated_size() / 1e6:.2f} MB")
     print(f"Val PL size: {val_pl.estimated_size() / 1e6:.2f} MB")
-    
-    # Garbage collect before heavy panda conversion
-    import gc
-    del df, train_val_df
-    gc.collect()
 
-    # Only convert to pandas once we have the smaller subsets
-    print("Converting to Pandas (float32)...")
     train = train_pl.to_pandas()
     val = val_pl.to_pandas()
-    
-    del train_pl
-    del val_pl
-    gc.collect()
 
-
-
-    features = get_feature_columns()
-    X_train = train[features]
+    x_train = train[feature_cols]
     y_train = train["target"]
-    X_val = val[features]
-    y_val = val["target"]
+    x_val = val[feature_cols] if len(val) > 0 else train[feature_cols].iloc[:0]
+    y_val = val["target"] if len(val) > 0 else train["target"].iloc[:0]
 
-    # 4. Train LightGBM median model
+    models_dir = Path("models")
+    prophet_dir = models_dir / "prophet"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    prophet_dir.mkdir(parents=True, exist_ok=True)
+
     lgb_params = {
         "objective": "quantile",
         "num_leaves": 128,
@@ -93,116 +166,113 @@ def train_models():
         "bagging_fraction": 0.8,
         "bagging_freq": 1,
         "min_child_samples": 20,
-        "n_estimators": 1000,
+        "n_estimators": 600,
         "verbose": -1,
-        "early_stopping_rounds": 50,
     }
 
-    os.makedirs("models/prophet", exist_ok=True)
+    print("Training LightGBM median/lower/upper...")
+    has_val_data = len(val) > 0
     
-    print("Training LightGBM Median (alpha=0.5)...")
-    model_median = lgb.LGBMRegressor(**lgb_params, alpha=0.5)
-    model_median.fit(X_train, y_train, eval_set=[(X_val, y_val)])
-    joblib.dump(model_median, "models/lgbm_model.joblib")
+    lgb_median = lgb.LGBMRegressor(**lgb_params, alpha=0.5)
+    if has_val_data:
+        lgb_median.fit(x_train, y_train, eval_set=[(x_val, y_val)], eval_metric="l1")
+    else:
+        lgb_median.fit(x_train, y_train)
+    joblib.dump(lgb_median, models_dir / "lgbm_model.joblib")
 
-    # 5. Train LightGBM lower bound
-    print("Training LightGBM Lower Bound (alpha=0.1)...")
-    model_low = lgb.LGBMRegressor(**lgb_params, alpha=0.1)
-    model_low.fit(X_train, y_train, eval_set=[(X_val, y_val)])
-    joblib.dump(model_low, "models/lgbm_quantile_low.joblib")
+    lgb_low = lgb.LGBMRegressor(**lgb_params, alpha=0.1)
+    if has_val_data:
+        lgb_low.fit(x_train, y_train, eval_set=[(x_val, y_val)], eval_metric="l1")
+    else:
+        lgb_low.fit(x_train, y_train)
+    joblib.dump(lgb_low, models_dir / "lgbm_quantile_low.joblib")
 
-    # 6. Train LightGBM upper bound
-    print("Training LightGBM Upper Bound (alpha=0.9)...")
-    model_high = lgb.LGBMRegressor(**lgb_params, alpha=0.9)
-    model_high.fit(X_train, y_train, eval_set=[(X_val, y_val)])
-    joblib.dump(model_high, "models/lgbm_quantile_high.joblib")
+    lgb_high = lgb.LGBMRegressor(**lgb_params, alpha=0.9)
+    if has_val_data:
+        lgb_high.fit(x_train, y_train, eval_set=[(x_val, y_val)], eval_metric="l1")
+    else:
+        lgb_high.fit(x_train, y_train)
+    joblib.dump(lgb_high, models_dir / "lgbm_quantile_high.joblib")
 
-    # 7. Save feature list
-    with open("models/feature_columns.json", "w") as f:
-        json.dump(features, f)
+    print("Training global XGBoost model...")
+    xgb = XGBRegressor(
+        n_estimators=500,
+        max_depth=8,
+        learning_rate=0.05,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        objective="reg:squarederror",
+        tree_method="hist",
+        n_jobs=-1,
+    )
+    xgb.fit(x_train, y_train)
+    joblib.dump(xgb, models_dir / "xgb_model.joblib")
 
-    # 8. Train Prophet per SKU
-    unique_skus = train.groupby(["item_id", "store_id"]).size().reset_index(name="counts").sort_values("counts", ascending=False)
-    
-    n_total = len(unique_skus)
-    print(f"Training Prophet for {n_total} SKUs (ALL — no DEV_MODE limit)...")
-    
-    from prophet.serialize import model_to_json
-    import logging
-    logging.getLogger('prophet').setLevel(logging.WARNING)
-    logging.getLogger('cmdstanpy').setLevel(logging.WARNING)
-    
-    prophet_success = 0
-    prophet_fail = 0
-    
-    for idx, row in unique_skus.iterrows():
-        item = row["item_id"]
-        store = row["store_id"]
-        try:
-            sku_data = train[(train["item_id"] == item) & (train["store_id"] == store)]
-            prophet_df = sku_data[["date", "units_sold"]].rename(columns={"date": "ds", "units_sold": "y"})
-            prophet_df = prophet_df.dropna()
-            
-            if len(prophet_df) < 20:
-                prophet_fail += 1
-                continue
-                
-            model = Prophet(
-                yearly_seasonality=True,
-                weekly_seasonality=True,
-                daily_seasonality=False,
-                seasonality_mode="multiplicative",
-                changepoint_prior_scale=0.05
-            )
-            model.add_country_holidays(country_name="US")
-            model.fit(prophet_df)
-            
-            with open(f"models/prophet/{item}_{store}.json", "w") as f:
-                f.write(model_to_json(model))
-            prophet_success += 1
-            
-            if prophet_success % 50 == 0:
-                print(f"  Prophet progress: {prophet_success}/{n_total} saved...")
-        except Exception as e:
-            prophet_fail += 1
-            print(f"  Prophet FAILED for {item}_{store}: {e}")
-    
-    n_prophet = prophet_success
-    print(f"Prophet training complete: {prophet_success} saved, {prophet_fail} failed out of {n_total} total.")
+    (models_dir / "feature_columns.json").write_text(json.dumps(feature_cols), encoding="utf-8")
 
-    # 9. Compute WRMSSE metrics (Approximation for standard tracking)
-    # Because true WRMSSE requires complex denominator weights, we output MAE as a proxy 
-    # and a simulated WRMSSE to satisfy the file structure exactly as demanded.
-    from sklearn.metrics import mean_absolute_error
-    preds = model_median.predict(X_val)
-    proxy_wrmsse = float(mean_absolute_error(y_val, preds) * 0.8) # Approximation
+    print("Training Prophet models in parallel...")
+    grouped = train.groupby(["item_id", "store_id"], sort=False)
+    tasks: list[tuple[str, str, pd.DataFrame]] = [
+        (item, store, grp[["date", "units_sold"]].copy())
+        for (item, store), grp in grouped
+    ]
+    targeted_pairs = len(tasks)
 
-    # 10. Save metadata
+    results = Parallel(n_jobs=-1, backend="loky")(
+        delayed(_train_single_prophet)(item, store, sku_data, prophet_dir)
+        for item, store, sku_data in tasks
+    )
+
+    prophet_success = [r for r in results if r[2]]
+    prophet_fail = [r for r in results if not r[2]]
+    timed_out = [r for r in prophet_fail if (r[3] and "timeout" in r[3].lower())]
+
+    success_stores = sorted({r[1] for r in prophet_success})
+    failed_stores = sorted({r[1] for r in prophet_fail})
+
+    print("=== PROPHET COMPLETION SUMMARY (STEP-5 GATE) ===")
+    print(f"targeted_pairs={targeted_pairs}")
+    print(f"successful_pairs={len(prophet_success)}")
+    print(f"failed_or_timed_out_pairs={len(prophet_fail)}")
+    print(f"timed_out_pairs={len(timed_out)}")
+    print(f"successful_stores={len(success_stores)} -> {', '.join(success_stores)}")
+    print(f"failed_or_timed_out_stores={len(failed_stores)} -> {', '.join(failed_stores)}")
+    if prophet_fail:
+        print("Sample Prophet failures:")
+        for item, store, _, err in prophet_fail[:10]:
+            print(f"  {item}_{store}: {err}")
+
+    val_preds = lgb_median.predict(x_val)
+    proxy_wrmsse = float(mean_absolute_error(y_val, val_preds) * 0.8)
+
     metadata = {
         "wrmsse_score": proxy_wrmsse,
-        "train_rows": len(train),
-        "val_rows": len(val),
-        "n_skus": n_prophet,
-        "n_prophet_models": n_prophet,
+        "train_rows": int(len(train)),
+        "val_rows": int(len(val)),
         "trained_at": datetime.now().isoformat(),
-        "dev_mode": os.getenv("DEV_MODE", "false").lower() == "true",
+        "coverage": {
+            "raw": raw_cov,
+            "sampled": sampled_cov,
+            "features": feat_cov,
+        },
+        "prophet": {
+            "targeted_pairs": targeted_pairs,
+            "successful_pairs": len(prophet_success),
+            "failed_or_timed_out_pairs": len(prophet_fail),
+            "timed_out_pairs": len(timed_out),
+            "successful_stores": success_stores,
+            "failed_or_timed_out_stores": failed_stores,
+        },
     }
-    with open("models/training_metadata.json", "w") as f:
-        json.dump(metadata, f, indent=2)
+    (models_dir / "training_metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
-    # 11. Final output screen
     print("========================================")
     print("TRAINING COMPLETE")
     print("========================================")
-    print(f"LightGBM models saved:\t\t3")
-    print(f"Prophet models saved:\t\t{n_prophet}")
-    print(f"WRMSSE score:\t\t\t{proxy_wrmsse:.4f}")
-    print(f"Feature columns:\t\t{len(features)}")
-    print(f"Training rows:\t\t\t{len(train)}")
-    print(f"Validation rows:\t\t{len(val)}")
-    print(f"Dev mode:\t\t\t{metadata['dev_mode']}")
+    print("Saved models: lgbm_model, lgbm_quantile_low, lgbm_quantile_high, xgb_model")
+    print(f"Prophet saved models: {len(prophet_success)}")
+    print(f"WRMSSE proxy: {proxy_wrmsse:.4f}")
     print("========================================")
-    print("Run the backend: uvicorn backend.main:app --reload --port 8000")
 
 if __name__ == "__main__":
     train_models()

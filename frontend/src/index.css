@@ -5,17 +5,31 @@
 @tailwind utilities;
 
 @layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
   body {
     /* The exact Buttermax bright yellow */
-    @apply bg-[#FFC900] text-black antialiased overflow-hidden selection:bg-black selection:text-[#FFC900];
+    @apply bg-[#FFC900] text-black antialiased overflow-x-hidden overflow-y-auto selection:bg-black selection:text-[#FFC900];
     font-family: 'Outfit', sans-serif;
-    cursor: none;
+    cursor: auto;
   }
 
   button,
   input,
   a {
-    cursor: none !important;
+    cursor: pointer;
+  }
+
+  input[type="text"],
+  input[type="search"],
+  input[type="range"],
+  select,
+  textarea {
+    cursor: auto;
   }
 }
 

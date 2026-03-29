@@ -1,0 +1,20 @@
+[
+  {
+    "store": "CA_1",
+    "itemId": "FOODS_1_001",
+    "barCount": 10,
+    "screenshotPath": "D:\\Sem-8\\DP\\DP2\\demand-forecasting\\artifacts\\ui-driver-check\\driver_explorer_CA_1.png"
+  },
+  {
+    "store": "TX_1",
+    "itemId": "FOODS_1_001",
+    "barCount": 10,
+    "screenshotPath": "D:\\Sem-8\\DP\\DP2\\demand-forecasting\\artifacts\\ui-driver-check\\driver_explorer_TX_1.png"
+  },
+  {
+    "store": "WI_1",
+    "itemId": "FOODS_1_001",
+    "barCount": 10,
+    "screenshotPath": "D:\\Sem-8\\DP\\DP2\\demand-forecasting\\artifacts\\ui-driver-check\\driver_explorer_WI_1.png"
+  }
+]

@@ -1,0 +1,27 @@
+{
+  "trained_at": "2026-03-28T21:01:01.669474",
+  "dataset": "m5-forecasting-accuracy",
+  "sampling_strategy": "stratified_365_days_per_series",
+  "split_date": "2016-03-27",
+  "train_rows": 9390920,
+  "test_rows": 884210,
+  "unique_series_covered": 30490,
+  "stores_covered": 10,
+  "best_model": "XGBoost",
+  "lgbm_metrics": {
+    "model": "LightGBM",
+    "RMSE": 1.9459,
+    "MAE": 0.9746,
+    "MAPE": 3207738371.33,
+    "WRMSSE_approx": 0.8119
+  },
+  "xgb_metrics": {
+    "model": "XGBoost",
+    "RMSE": 1.9673,
+    "MAE": 0.9802,
+    "MAPE": 3240668424.69,
+    "WRMSSE_approx": 0.8074
+  },
+  "prophet_series_ok": 70,
+  "prophet_series_fail": 0
+}

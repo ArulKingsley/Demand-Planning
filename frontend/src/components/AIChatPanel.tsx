@@ -3,10 +3,11 @@ import { apiClient } from "../api/client";
 
 export function AIChatPanel(): JSX.Element {
   const [messages, setMessages] = useState<Array<{ role: "user" | "assistant"; content: string }>>([
-    { role: "assistant", content: "HELLO DIRECTOR. AI DEMAND COPILOT ONLINE. ASK ME TO RUN EDA ON THE M5 DATASET OR GENERATE A COLD-START STRATEGY." }
+    { role: "assistant", content: "Hi - I'm your demand planning assistant. Ask me anything about your sales forecast, stock risks, or product performance." }
   ]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [activeIntent, setActiveIntent] = useState<string>("");
 
   async function sendMessage(e: React.FormEvent) {
     e.preventDefault();
@@ -18,7 +19,11 @@ export function AIChatPanel(): JSX.Element {
     setLoading(true);
 
     try {
-      const resp = await apiClient.agentChat(userMsg);
+      const history = messages.slice(-5);
+      const resp = await apiClient.agentChat(userMsg, undefined, undefined, history, activeIntent);
+      if (resp.resolved_intent) {
+        setActiveIntent(resp.resolved_intent);
+      }
       setMessages(prev => [...prev, { role: "assistant", content: resp.answer }]);
     } catch (err) {
       setMessages(prev => [...prev, {

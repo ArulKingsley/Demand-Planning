@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import polars as pl
@@ -77,7 +76,6 @@ def load_m5(data_dir: str) -> pl.DataFrame:
 
     The output contains daily sales records with calendar and price attributes.
     Processing is performed lazily and materialized only at the end to conserve memory.
-    If DEV_MODE=true is in the environment, it filters to 1 state (CA) to prevent OOM.
 
     Args:
         data_dir: Directory containing calendar.csv, sales_train_validation.csv,
@@ -98,10 +96,8 @@ def load_m5(data_dir: str) -> pl.DataFrame:
         calendar_lf = pl.scan_csv(str(paths[_CALENDAR_FILE]))
         prices_lf = pl.scan_csv(str(paths[_PRICES_FILE]))
 
-        # Dev mode check to prevent 57M-row OOM crashes during development
-        if os.getenv("DEV_MODE", "false").lower() == "true":
-            # Further limit to a single store and last 2 years of data to ensure local training finishes
-            sales_lf = sales_lf.filter(pl.col("store_id") == "CA_1")
+        # NOTE: Prior builds had DEV_MODE filters here that restricted to CA_1 and late dates.
+        # These were removed to ensure full multi-store coverage in production training/inference.
 
         # 2. Extract day columns (d_1, d_2, etc.) for melting
         day_columns = _get_sales_day_columns(sales_lf)
@@ -150,11 +146,6 @@ def load_m5(data_dir: str) -> pl.DataFrame:
                 pl.col("units_sold").fill_null(0).alias("units_sold")
             )
         )
-
-        # 6. Apply date filtering for DEV_MODE if needed
-        if os.getenv("DEV_MODE", "false").lower() == "true":
-            from datetime import date
-            joined_lf = joined_lf.filter(pl.col("date") >= date(2014, 1, 1))
 
         # 7. Execute the graph and pull into memory
         return joined_lf.collect(streaming=True)

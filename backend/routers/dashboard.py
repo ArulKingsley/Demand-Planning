@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import polars as pl
 import pandas as pd
 from fastapi import APIRouter, Request, HTTPException
 
-from backend.runtime import ensure_master_df
+from backend.runtime import ensure_feature_store, ensure_master_df
 from backend.schemas import (
     DashboardSummaryResponse, HeroProduct, SellMoreItem, 
     DoNotStockItem, StockUpItem, TopDriver, PortfolioStats,
-    ExecutiveSummaryResponse, SummaryItem
+    CategoryMonthComparison, ExecutiveSummaryResponse, SummaryItem
 )
 from src.ai_agents import LLMClient
 
@@ -33,6 +33,21 @@ async def get_dashboard_metrics(request: Request) -> DashboardSummaryResponse:
     
     # 2. Portfolio Stats & Health Score
     total_skus = latest_df["item_id"].n_unique()
+
+    # Demand drift: last 7d vs prior 7d mean differs by >15%
+    drift_df = (
+        latest_df.sort("date")
+        .group_by("item_id")
+        .agg([
+            pl.col("units_sold").tail(7).mean().alias("last7"),
+            pl.col("units_sold").tail(14).head(7).mean().alias("prev7"),
+        ])
+        .with_columns(pl.col("prev7").fill_null(pl.col("last7")))
+        .with_columns(
+            rel_change=(pl.col("last7") - pl.col("prev7")) / (pl.col("prev7").abs() + 0.01)
+        )
+    )
+    drifting_count = len(drift_df.filter(pl.col("rel_change").abs() > 0.15))
     
     agg = latest_df.group_by("item_id").agg([
         pl.col("units_sold").tail(7).mean().alias("current_stock"),
@@ -159,11 +174,19 @@ async def get_dashboard_metrics(request: Request) -> DashboardSummaryResponse:
 async def get_executive_summary_legacy(request: Request) -> ExecutiveSummaryResponse:
     """Legacy endpoint for ExecutiveDashboard.tsx."""
     master = ensure_master_df(request)
+    fs_df = ensure_feature_store(request)
     if master is None:
         raise HTTPException(status_code=500, detail="System initializing.")
 
-    latest_df = master.filter(pl.col("store_id") == "CA_1").sort("date")
+    source_df = fs_df if fs_df is not None and len(fs_df) > 0 else master
+    latest_df = source_df.filter(pl.col("store_id") == "CA_1").sort("date")
     last_date = latest_df["date"].max()
+    if last_date is None:
+        raise HTTPException(status_code=500, detail="No dated rows available for summary.")
+
+    this_month_start = date(last_date.year, last_date.month, 1)
+    last_month_end = this_month_start - timedelta(days=1)
+    last_month_start = date(last_month_end.year, last_month_end.month, 1)
     
     agg = latest_df.group_by("item_id").agg([
         pl.col("units_sold").tail(7).mean().alias("current_stock"),
@@ -190,10 +213,47 @@ async def get_executive_summary_legacy(request: Request) -> ExecutiveSummaryResp
     ]).fill_null(0.0)
     risk_count = len(all_agg.filter(pl.col("cs") < pl.col("fm") * 0.5))
 
+    # Month-on-month category totals (this month vs previous month)
+    this_month = (
+        latest_df
+        .filter(pl.col("date") >= this_month_start)
+        .group_by("cat_id")
+        .agg(pl.col("units_sold").sum().alias("this_month_units"))
+    )
+    last_month = (
+        latest_df
+        .filter((pl.col("date") >= last_month_start) & (pl.col("date") <= last_month_end))
+        .group_by("cat_id")
+        .agg(pl.col("units_sold").sum().alias("last_month_units"))
+    )
+    this_map = {
+        str(r["cat_id"]): float(r.get("this_month_units", 0.0) or 0.0)
+        for r in this_month.to_dicts()
+        if r.get("cat_id") is not None
+    }
+    last_map = {
+        str(r["cat_id"]): float(r.get("last_month_units", 0.0) or 0.0)
+        for r in last_month.to_dicts()
+        if r.get("cat_id") is not None
+    }
+
+    category_order = ["FOODS", "HOBBIES", "HOUSEHOLD"]
+    monthly_category_comparison = [
+        CategoryMonthComparison(
+            cat_id=cat,
+            this_month_units=this_map.get(cat, 0.0),
+            last_month_units=last_map.get(cat, 0.0),
+        )
+        for cat in category_order
+    ]
+
     return ExecutiveSummaryResponse(
         total_predicted_units=sum(w.predicted_sales for w in winners) * 5,
         winners=winners,
         risk_count=risk_count,
         category_distribution=cat_dist,
-        update_date=last_date.strftime("%Y-%m-%d")
+        update_date=last_date.strftime("%Y-%m-%d"),
+        this_month_label=this_month_start.strftime("%b %Y"),
+        last_month_label=last_month_start.strftime("%b %Y"),
+        monthly_category_comparison=monthly_category_comparison,
     )

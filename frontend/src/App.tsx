@@ -1,4 +1,4 @@
-﻿import { useState, useMemo } from "react";
+import { useState, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { ForecastView } from "./components/ForecastView";
 import { InventoryAlerts } from "./components/InventoryAlerts";
@@ -7,16 +7,20 @@ import { ColdStartTab } from "./components/ColdStartTab";
 import { AIChatPanel } from "./components/AIChatPanel";
 import { CustomCursor } from "./components/CustomCursor";
 import { ExecutiveDashboard } from "./components/ExecutiveDashboard";
+import { ScenarioLab } from "./components/ScenarioLab";
 
-type TabKey = "dashboard" | "forecast" | "inventory" | "drivers" | "coldstart" | "chat";
+const showCustomCursor = import.meta.env.VITE_CUSTOM_CURSOR === "true";
 
-const TABS: { key: TabKey; label: string }[] = [
-  { key: "dashboard", label: "COMMAND CENTER" },
-  { key: "forecast", label: "FORECAST" },
-  { key: "inventory", label: "ALERTS" },
-  { key: "drivers", label: "DRIVERS" },
-  { key: "coldstart", label: "COLD START" },
-  { key: "chat", label: "COPILOT" },
+type TabKey = "dashboard" | "forecast" | "scenario" | "inventory" | "drivers" | "coldstart" | "chat";
+
+const TABS: { key: TabKey; label: string; hint: string }[] = [
+  { key: "dashboard", label: "OVERVIEW", hint: "1 — Snapshot" },
+  { key: "forecast", label: "FORECAST", hint: "2 — Demand" },
+  { key: "scenario", label: "SCENARIOS", hint: "3 — What-if" },
+  { key: "inventory", label: "ALERTS", hint: "4 — Stock risk" },
+  { key: "drivers", label: "DRIVERS", hint: "Why demand moves" },
+  { key: "coldstart", label: "NEW SKU", hint: "No history" },
+  { key: "chat", label: "COPILOT", hint: "Ask" },
 ];
 
 export default function App(): JSX.Element {
@@ -26,6 +30,7 @@ export default function App(): JSX.Element {
     switch (activeTab) {
       case "dashboard": return <ExecutiveDashboard />;
       case "forecast": return <ForecastView />;
+      case "scenario": return <ScenarioLab />;
       case "inventory": return <InventoryAlerts />;
       case "drivers": return <DriverExplorer />;
       case "coldstart": return <ColdStartTab />;
@@ -36,10 +41,33 @@ export default function App(): JSX.Element {
 
   return (
     <>
-      <CustomCursor />
+      {showCustomCursor && <CustomCursor />}
       <div className="bg-noise" />
 
-      <div className="min-h-screen relative flex flex-col pt-6 px-6 pb-0 overflow-y-auto w-full">
+      <div className="min-h-screen relative flex flex-col pt-6 px-6 pb-12 w-full">
+
+        {/* Guided workflow */}
+        <aside className="relative z-20 mb-6 max-w-4xl border-4 border-black bg-white p-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)]">
+          <p className="font-black uppercase text-xs tracking-widest text-black/50 mb-2">Start here</p>
+          <ol className="flex flex-wrap gap-4 text-sm font-bold text-black">
+            <li className="flex items-center gap-2">
+              <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-black text-[#FFC900] text-xs font-black">1</span>
+              Review overview
+            </li>
+            <li className="flex items-center gap-2">
+              <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-black text-[#FFC900] text-xs font-black">2</span>
+              Run a forecast for item + store
+            </li>
+            <li className="flex items-center gap-2">
+              <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-black text-[#FFC900] text-xs font-black">3</span>
+              Stress-test price / promo in Scenarios
+            </li>
+            <li className="flex items-center gap-2">
+              <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-black text-[#FFC900] text-xs font-black">4</span>
+              Check Alerts & Drivers, then Copilot for questions
+            </li>
+          </ol>
+        </aside>
 
         {/* Top Navbar */}
         <header className="relative z-20 flex flex-wrap justify-between items-center gap-6 mb-12">
@@ -48,7 +76,7 @@ export default function App(): JSX.Element {
             <svg viewBox="0 0 100 100" className="w-8 h-8 fill-black">
               <path d="M20,20 L40,50 L20,80 L35,80 L50,58 L65,80 L80,80 L60,50 L80,20 L65,20 L50,42 L35,20 Z" />
             </svg>
-            <span className="font-black text-2xl uppercase tracking-tighter">NEXUS</span>
+            <span className="font-black text-2xl uppercase tracking-tighter">Demand IQ</span>
           </div>
 
           {/* Pill Navigation */}
@@ -57,11 +85,14 @@ export default function App(): JSX.Element {
               const isActive = activeTab === tab.key;
               return (
                 <button
+                  type="button"
+                  title={tab.hint}
                   key={tab.key}
                   onClick={() => setActiveTab(tab.key)}
-                  className={`brutalist-button text-base px-8 py-3 ${isActive ? "bg-black text-[#FFC900] shadow-none translate-y-1 translate-x-1" : "bg-white border-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:translate-y-0.5 hover:translate-x-0.5 hover:shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]"}`}
+                  className={`brutalist-button text-base px-6 py-3 ${isActive ? "bg-black text-[#FFC900] shadow-none translate-y-1 translate-x-1" : "bg-white border-4 shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] hover:translate-y-0.5 hover:translate-x-0.5 hover:shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]"}`}
                 >
-                  {tab.label}
+                  <span className="block leading-tight">{tab.label}</span>
+                  <span className="block text-[10px] font-bold normal-case opacity-70 mt-0.5">{tab.hint}</span>
                 </button>
               );
             })}
@@ -74,17 +105,17 @@ export default function App(): JSX.Element {
             DEMAND
           </h1>
           <h1 className="text-[10rem] xl:text-[16rem] font-script text-black leading-none" style={{ marginTop: "-8rem" }}>
-            nexus
+            IQ
           </h1>
         </div>
 
         {/* Floating Brutalist Main Panel */}
-        <div className="flex-1 relative z-10 flex items-center justify-center pb-12 w-full max-w-7xl mx-auto">
+        <div className="flex-1 relative z-10 flex items-start justify-center pb-12 w-full max-w-7xl mx-auto">
           <motion.main
             initial={{ opacity: 0, y: 50 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.5, ease: "easeOut" }}
-            className="w-full h-[75vh] min-h-[600px] brutalist-card bg-white overflow-hidden flex flex-col relative"
+            className="w-full min-h-[75vh] brutalist-card bg-white flex flex-col relative"
           >
             {/* Corner tech details */}
             <div className="absolute top-0 left-0 w-8 h-8 border-b-4 border-r-4 border-black z-20 bg-[#FFC900]" />
@@ -97,7 +128,7 @@ export default function App(): JSX.Element {
                 animate={{ opacity: 1, x: 0 }}
                 exit={{ opacity: 0, x: 20 }}
                 transition={{ duration: 0.2 }}
-                className="w-full h-full p-8 md:p-12 overflow-y-auto"
+                className="w-full p-8 md:p-12"
               >
                 {Content}
               </motion.div>

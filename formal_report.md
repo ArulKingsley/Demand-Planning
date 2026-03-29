@@ -1,7 +1,7 @@
-# Technical Report: Demand Forecasting Command Center (NEXUS)
+# Technical Report: Demand Forecasting Command Center (DEMAND IQ)
 
 ### 1. Project Title
-**NEXUS: AI-Powered Demand Forecasting & Supply Chain Command Center**
+**DEMAND IQ: AI-Powered Demand Forecasting & Supply Chain Command Center**
 
 ---
 

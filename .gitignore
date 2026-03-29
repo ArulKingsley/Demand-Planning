@@ -42,3 +42,6 @@ Thumbs.db
 .tmp/
 .mypy_cache/
 ruff_cache/
+
+# Virtual Environment
+.venv/

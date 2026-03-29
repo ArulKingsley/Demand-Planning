@@ -5,6 +5,7 @@ pandas
 
 # ML
 lightgbm
+xgboost
 scikit-learn
 shap
 
@@ -22,6 +23,8 @@ redis
 httpx
 
 # LLM providers
+openai
+anthropic
 groq
 google-generativeai
 

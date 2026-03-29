@@ -31,12 +31,17 @@ async def agent_chat_endpoint(payload: AgentChatRequest, request: Request) -> Ag
         )
     
     agents = DemandAgents()
-    message = user_message.lower()
+    history = (payload.history or [])[-5:]
+    intent = agents.classify_intent(user_message, history)
+
+    # Follow-up continuity: preserve active business intent if current turn is generic/greeting.
+    active_intent = (payload.active_intent or "").strip().lower()
+    business_intents = {"forecast", "inventory", "cold_start", "drivers", "eda"}
+    if active_intent in business_intents and intent in {"general", "greeting"}:
+        intent = active_intent
     
     try:
-        # 1. Routing Logic
-        if any(k in message for k in ["cold", "new", "launch", "similar"]):
-            # ... (cold start logic as before)
+        if intent == "cold_start":
             catalog = (
                 master.to_pandas()
                 .groupby(["item_id", "cat_id", "dept_id", "store_id", "state_id"], as_index=False)
@@ -50,14 +55,14 @@ async def agent_chat_endpoint(payload: AgentChatRequest, request: Request) -> Ag
             }
             answer = agents.cold_start_agent(
                 attributes=query_attr,
-                similar_skus=catalog.head(5)[["item_id", "avg_weekly_sales"]].to_dict(orient="records")
+                similar_skus=catalog.head(5)[["item_id", "avg_weekly_sales"]].to_dict(orient="records"),
+                question=user_message,
+                history=history,
             )
             agent_used = "cold_start"
-        elif any(k in message for k in ["explain", "forecast", "predict", "why", "demand", "trend", "future"]):
-            # ... (forecast logic as before)
+        elif intent in {"forecast", "drivers"}:
             item_id = payload.item_id or "FOODS_1_001"
             store_id = payload.store_id or "CA_1"
-            import polars as pl
             sku = master.filter((pl.col("item_id") == item_id) & (pl.col("store_id") == store_id)).sort("date")
             if len(sku) > 0:
                 recent = sku.tail(28)
@@ -68,13 +73,22 @@ async def agent_chat_endpoint(payload: AgentChatRequest, request: Request) -> Ag
                     "min_sales_28d": float(recent["units_sold"].min()),
                     "max_sales_28d": float(recent["units_sold"].max()),
                     "total_rows": len(sku),
+                    "data_available": True,
                 }
-                answer = agents.forecast_explainer(forecast_dict=stats)
+                answer = agents.forecast_explainer(forecast_dict=stats, question=user_message, history=history)
             else:
-                answer = f"No data found for {item_id} in {store_id}."
+                answer = agents.forecast_explainer(
+                    forecast_dict={
+                        "item_id": item_id,
+                        "store_id": store_id,
+                        "data_available": False,
+                        "message": "No rows found for this SKU/store.",
+                    },
+                    question=user_message,
+                    history=history,
+                )
             agent_used = "forecast_explainer"
-        elif any(k in message for k in ["inventory", "stock", "reorder", "replenish", "optimize"]):
-            # Inventory optimization agent
+        elif intent == "inventory":
             item_id = payload.item_id or "FOODS_1_001"
             store_id = payload.store_id or "CA_1"
             
@@ -96,21 +110,33 @@ async def agent_chat_endpoint(payload: AgentChatRequest, request: Request) -> Ag
                     "current_stock": round(current_stock, 2),
                     "reorder_point": round(reorder_point, 2),
                     "safety_stock": round(safety_stock, 2),
-                    "avg_demand": round(avg_demand, 2)
+                    "avg_demand": round(avg_demand, 2),
+                    "data_available": True,
                 }
-                answer = agents.decision_agent(inventory_stats=stats)
+                answer = agents.decision_agent(inventory_stats=stats, question=user_message, history=history)
             else:
-                answer = f"No inventory data found for {item_id} in {store_id}."
+                answer = agents.decision_agent(
+                    inventory_stats={
+                        "item_id": item_id,
+                        "store_id": store_id,
+                        "data_available": False,
+                        "message": "No inventory rows found for this SKU/store.",
+                    },
+                    question=user_message,
+                    history=history,
+                )
             agent_used = "decision_agent"
-        elif any(k in message for k in ["data", "stats", "summary", "pattern", "sales", "history", "analytics", "analyze"]):
-            # EDA agent for specific data analysis requests
+        elif intent == "eda":
             item_id = payload.item_id or "FOODS_1_001"
             store_id = payload.store_id or "CA_1"
-            answer = agents.eda_agent(item_id=item_id, store_id=store_id, df=master)
+            answer = agents.eda_agent(item_id=item_id, store_id=store_id, df=master, history=history)
             agent_used = "eda"
         else:
-            # Fallback: Conversational Agent for greetings and general chat
-            answer = agents.conversational_agent(question=user_message)
+            # Greetings are only allowed when there is no active business intent.
+            if intent == "greeting" and active_intent in business_intents:
+                intent = active_intent
+
+            answer = agents.conversational_agent(question=user_message, history=history)
             agent_used = "conversational"
     except Exception as e:
         answer = f"Agent error: {str(e)}. The AI service may be temporarily unavailable."
@@ -118,5 +144,5 @@ async def agent_chat_endpoint(payload: AgentChatRequest, request: Request) -> Ag
     
     return AgentChatResponse(
         response=answer, agent_used=agent_used, sources=[],
-        agent=agent_used, answer=answer
+        agent=agent_used, answer=answer, resolved_intent=intent
     )

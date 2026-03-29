@@ -1,0 +1,9 @@
+{
+  "wrmsse_score": 0.8216227083579586,
+  "train_rows": 2384318,
+  "val_rows": 85372,
+  "n_skus": "GLOBAL (ALL)",
+  "trained_at": "2026-03-27T01:03:41.321263",
+  "dev_mode": true,
+  "model_architecture": "Global LightGBM Cross-Series"
+}

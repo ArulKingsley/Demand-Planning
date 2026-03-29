@@ -1,4 +1,4 @@
-﻿"""Pydantic schemas for backend API contracts. 
+"""Pydantic schemas for backend API contracts. 
 Dual-schema support to maintain backward compatibility with legacy frontend while satisfying new Step 4 spec.
 """
 
@@ -45,7 +45,24 @@ class ForecastResponse(BaseModel):
     last_known_date: str = ""
     last_known_sales: float = 0.0
     model_used: str = "lgbm+prophet"
+    # Training-set WRMSSE proxy from metadata (model quality); not interval calibration.
     wrmsse_score: float = 0.0
+    # Share of last-28d actuals falling inside per-day forecast bounds (calibration proxy).
+    calibration_coverage: float = Field(
+        0.0,
+        description="Interval sharpness score (0-1): narrower predicted bands vs point forecast score higher",
+    )
+
+
+class ForecastOptionsItem(BaseModel):
+    """Supported store options for one item in the forecast UI."""
+    item_id: str
+    stores: list[str]
+
+
+class ForecastOptionsResponse(BaseModel):
+    """Supported item-store combinations for forecast dropdowns."""
+    items: list[ForecastOptionsItem]
 
 
 class InventoryAlert(BaseModel):
@@ -128,6 +145,9 @@ class AgentChatRequest(BaseModel):
     question: str | None = None # Legacy support
     item_id: str | None = None
     store_id: str | None = None
+    session_id: str | None = None
+    active_intent: str | None = None
+    history: list[dict[str, str]] = []
 
 
 class AgentChatResponse(BaseModel):
@@ -139,6 +159,7 @@ class AgentChatResponse(BaseModel):
     # Legacy Support
     agent: str = ""
     answer: str = ""
+    resolved_intent: str = ""
 
 
 # Dashboard / Executive Summary Support
@@ -149,6 +170,13 @@ class SummaryItem(BaseModel):
     trend: str  # e.g. "up", "down"
 
 
+class CategoryMonthComparison(BaseModel):
+    """Month-over-month category sales comparison."""
+    cat_id: str
+    this_month_units: float
+    last_month_units: float
+
+
 class ExecutiveSummaryResponse(BaseModel):
     """TL;DR dashboard response. (Backward compatible)"""
     total_predicted_units: float
@@ -156,6 +184,9 @@ class ExecutiveSummaryResponse(BaseModel):
     risk_count: int
     category_distribution: dict[str, float]
     update_date: str
+    this_month_label: str = ""
+    last_month_label: str = ""
+    monthly_category_comparison: list[CategoryMonthComparison] = []
 
 
 # New Dashboard / Command Center Schemas (as previously defined)
@@ -230,7 +261,8 @@ class ScenarioOverride(BaseModel):
     params: dict[str, Any]
 
 class WhatIfRequest(BaseModel):
-    item_id: str
+    item_id: str | None = None
+    cat_id: str | None = None
     store_id: str
     horizon: int = 28
     scenarios: list[ScenarioOverride]
@@ -242,7 +274,8 @@ class WhatIfForecast(BaseModel):
     externally_adjusted_days: list[int] = []
 
 class WhatIfResponse(BaseModel):
-    item_id: str
+    item_id: str | None = None
+    cat_id: str | None = None
     store_id: str
     dates: list[str]
     baseline: Any # ForecastResponse-like
