@@ -7,10 +7,9 @@ import numpy as np
 import polars as pl
 from fastapi import APIRouter, Request, HTTPException
 
-from backend.runtime import ensure_master_df, load_models
-from backend.schemas import WhatIfRequest, WhatIfResponse, WhatIfForecast
-from backend.routers.forecast import forecast_endpoint, ForecastRequest
-from src.feature_engineer import engineer_features
+from backend.runtime import ensure_master_df, ensure_feature_store, load_models
+from backend.routers.forecast import forecast_endpoint
+from backend.schemas import ForecastRequest, WhatIfRequest, WhatIfResponse, WhatIfForecast
 
 
 router = APIRouter(prefix="/what-if", tags=["what-if"])
@@ -21,6 +20,7 @@ router = APIRouter(prefix="/what-if", tags=["what-if"])
 async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfResponse:
     """Compare baseline forecast with a manually overridden scenario."""
     master = ensure_master_df(request)
+    fs_df = ensure_feature_store(request)
     context = request.app.state.context
     
     # Lazy-load models if needed
@@ -32,8 +32,8 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
     model_high = context.get("lgbm_high")
     feature_cols = context.get("feature_columns")
 
-    if master is None or model is None:
-        raise HTTPException(status_code=500, detail="System initializing or models missing.")
+    if master is None or model is None or fs_df is None:
+        raise HTTPException(status_code=500, detail="System initializing or models/feature_store missing.")
 
     # 1. Get Baseline Forecast
     baseline = await forecast_endpoint(
@@ -41,23 +41,33 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
         request
     )
 
-    # 2. Prepare Scenario Forecast with RECURSIVE lag updates
-    sku_data = master.filter(
+    # 2. Extract Data
+    sku_master = master.filter(
         (pl.col("item_id") == payload.item_id) & (pl.col("store_id") == payload.store_id)
     ).sort("date")
     
-    if len(sku_data) == 0:
-        raise HTTPException(status_code=404, detail=f"SKU {payload.item_id} not found.")
+    sku_features = fs_df.filter(
+        (pl.col("item_id") == payload.item_id) & (pl.col("store_id") == payload.store_id)
+    ).sort("date")
     
-    featured = engineer_features(sku_data)
-    last_date = sku_data["date"].max()
-    base_X = featured.tail(1).select(feature_cols).to_pandas()
+    if len(sku_master) == 0 or len(sku_features) == 0:
+        raise HTTPException(status_code=404, detail=f"SKU {payload.item_id} not found.")
+
+    last_date = sku_master["date"].max()
+    
+    # Use pre-computed Feature Store row instead of engineer_features()
+    base_X = sku_features.tail(1).select(feature_cols).to_pandas()
+    
+    # Cast categorical features for LightGBM
+    for c in ["item_id", "store_id", "dept_id", "cat_id"]:
+        if c in base_X.columns:
+            base_X[c] = base_X[c].astype('category')
     
     # Get old price for price_change calculations
-    old_price = float(sku_data["sell_price"].tail(1)[0]) if "sell_price" in sku_data.columns else 1.0
+    old_price = float(sku_master["sell_price"].tail(1)[0]) if "sell_price" in sku_master.columns else 1.0
     
     # Initialize rolling buffer for recursive forecasting
-    historical_sales = sku_data["units_sold"].to_list()
+    historical_sales = sku_master["units_sold"].to_list()
     rolling_buffer = list(historical_sales[-28:]) if len(historical_sales) >= 28 else list(historical_sales)
     
     scenario_preds = []
@@ -152,7 +162,7 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
 
     # 4. Price Optimization (Level 3 Upgrade)
     from backend.runtime import estimate_elasticity, find_optimal_price
-    hist_prices = sku_data["sell_price"].to_list() if "sell_price" in sku_data.columns else [old_price] * len(historical_sales)
+    hist_prices = sku_master["sell_price"].to_list() if "sell_price" in sku_master.columns else [old_price] * len(historical_sales)
     elasticity = estimate_elasticity(hist_prices, historical_sales)
     opt_price = find_optimal_price(old_price, float(np.mean(historical_sales[-28:])), elasticity)
 

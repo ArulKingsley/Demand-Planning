@@ -83,8 +83,33 @@ def ensure_master_df(request: Request):
         context["startup_error"] = str(exc)
         return None
 
+def ensure_feature_store(request: Request):
+    """Load and cache pre-computed Feature Store array for fast online inference."""
+    from src.feature_store import FeatureStore
+    
+    context = request.app.state.context
+    fs_df = context.get("feature_store_df")
+    if fs_df is not None:
+        return fs_df
+
+    try:
+        # Load the materialized features from project-root data directory.
+        project_root = Path(__file__).resolve().parents[1]
+        store = FeatureStore(store_dir=str(project_root / "data" / "feature_store"))
+        fs_df = store.load_features()
+        context["feature_store_df"] = fs_df
+        return fs_df
+    except Exception as exc:
+        print(f"ERROR: Failed to load Feature Store: {exc}")
+        return None
+
 def load_models(context: dict):
-    """Load persistent ML models and feature definitions into the global context."""
+    """Load persistent ML models and feature definitions into the global context.
+    
+    Loads both M5 (demand-forecasting) and Rossmann (DemandIQ) pre-trained artifacts.
+    Uses .pkl files from Kaggle training; falls back to .joblib if unavailable.
+    No retraining occurs—all models are production artifacts.
+    """
     import joblib
     import json
     
@@ -94,23 +119,97 @@ def load_models(context: dict):
         return
 
     try:
-        # Load LightGBM quantiles
-        context["lgbm_median"] = joblib.load(models_dir / "lgbm_model.joblib")
-        context["lgbm_low"] = joblib.load(models_dir / "lgbm_quantile_low.joblib")
-        context["lgbm_high"] = joblib.load(models_dir / "lgbm_quantile_high.joblib")
+        # Load feature columns first so we can enforce artifact compatibility.
+        fc_path = models_dir / "feature_columns.json"
+        if fc_path.exists():
+            with open(fc_path, "r") as f:
+                context["feature_columns"] = json.load(f)
+
+        expected_n_features = None
+        if isinstance(context.get("feature_columns"), list):
+            expected_n_features = len(context["feature_columns"])
+
+        # Load M5 median model. Prefer current production artifact first, then legacy fallback.
+        # Root-cause fix: legacy m5_lgbm_model.pkl was trained with 23 features, while
+        # current pipeline and feature_columns.json use 34 features.
+        median_candidates = [models_dir / "lgbm_model.joblib", models_dir / "m5_lgbm_model.pkl"]
+        context["lgbm_median"] = None
+        for candidate in median_candidates:
+            if not candidate.exists():
+                continue
+            model = joblib.load(candidate)
+            n_features = getattr(model, "n_features_in_", None)
+            if expected_n_features is not None and n_features is not None and n_features != expected_n_features:
+                print(
+                    f"WARNING: Skipping incompatible model artifact '{candidate.name}' "
+                    f"(n_features={n_features}, expected={expected_n_features})."
+                )
+                continue
+            context["lgbm_median"] = model
+            break
         
-        # Load feature columns
-        with open(models_dir / "feature_columns.json", "r") as f:
-            context["feature_columns"] = json.load(f)
-            
-        # Load training metadata (WRMSSE)
+        # Load quantile models (if available as separate artifacts), with compatibility checks.
+        low_path = models_dir / "lgbm_quantile_low.joblib"
+        high_path = models_dir / "lgbm_quantile_high.joblib"
+
+        context["lgbm_low"] = context["lgbm_median"]
+        if low_path.exists():
+            low_model = joblib.load(low_path)
+            low_n_features = getattr(low_model, "n_features_in_", None)
+            if expected_n_features is None or low_n_features is None or low_n_features == expected_n_features:
+                context["lgbm_low"] = low_model
+            else:
+                print(
+                    f"WARNING: Skipping incompatible quantile model '{low_path.name}' "
+                    f"(n_features={low_n_features}, expected={expected_n_features})."
+                )
+
+        context["lgbm_high"] = context["lgbm_median"]
+        if high_path.exists():
+            high_model = joblib.load(high_path)
+            high_n_features = getattr(high_model, "n_features_in_", None)
+            if expected_n_features is None or high_n_features is None or high_n_features == expected_n_features:
+                context["lgbm_high"] = high_model
+            else:
+                print(
+                    f"WARNING: Skipping incompatible quantile model '{high_path.name}' "
+                    f"(n_features={high_n_features}, expected={expected_n_features})."
+                )
+        
+        # Load Rossmann/DemandIQ models (for forecast fallback/cold-start)
+        rossmann_lgbm_path = models_dir / "lgbm_model.pkl"
+        if rossmann_lgbm_path.exists():
+            context["rossmann_lgbm"] = joblib.load(rossmann_lgbm_path)
+        
+        # Load M5 XGBoost (for ensemble forecasts)
+        m5_xgb_path = models_dir / "m5_xgb_model.pkl"
+        if m5_xgb_path.exists():
+            context["m5_xgb"] = joblib.load(m5_xgb_path)
+        
+        # Load Rossmann XGBoost (for ensemble forecasts)
+        rossmann_xgb_path = models_dir / "xgb_model.pkl"
+        if rossmann_xgb_path.exists():
+            context["rossmann_xgb"] = joblib.load(rossmann_xgb_path)
+        
+        # Load training metadata (WRMSSE/performance)
         try:
-            with open(models_dir / "training_metadata.json", "r") as f:
-                context["training_metadata"] = json.load(f)
+            m5_meta_path = models_dir / "m5_training_metadata.json"
+            if m5_meta_path.exists():
+                with open(m5_meta_path, "r") as f:
+                    context["training_metadata"] = json.load(f)
+            else:
+                with open(models_dir / "training_metadata.json", "r") as f:
+                    context["training_metadata"] = json.load(f)
         except:
             context["training_metadata"] = {"wrmsse_score": 0.0}
             
-        print(f"SUCCESS: Loaded 3 LightGBM models and metadata into memory.")
+        loaded_count = sum([
+            context.get("lgbm_median") is not None,
+            context.get("m5_xgb") is not None,
+            context.get("rossmann_lgbm") is not None,
+            context.get("rossmann_xgb") is not None,
+        ])
+        print(f"SUCCESS: Loaded {loaded_count} pre-trained production models into memory (no retraining).")
     except Exception as e:
         print(f"ERROR: Failed to load models: {e}")
 
