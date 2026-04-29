@@ -9,7 +9,13 @@ import pandas as pd
 import polars as pl
 
 from backend.runtime import ensure_master_df, ensure_feature_store, load_models
-from backend.routers.cold_start import cold_start_endpoint
+from backend.routers.cold_start import (
+    _build_category_month_index_map,
+    _build_raw_long_category_month_index_map,
+    _has_full_core_month_coverage,
+    _lookup_seasonal_index,
+    cold_start_endpoint,
+)
 from backend.schemas import (
     ColdStartRequest,
     ForecastOptionsItem,
@@ -32,6 +38,44 @@ def _safe_lag(buffer: list[float], lag: int) -> float:
         return float(buffer[-lag])
     # When requested lag is unavailable, carry forward the latest known value.
     return float(buffer[-1])
+
+
+def _estimate_residual_half_width(series: list[float]) -> float:
+    """Estimate a robust one-step residual scale from recent history.
+
+    This is used as a floor for interval half-widths to avoid overly narrow bands.
+    """
+    if not series:
+        return 0.0
+
+    recent = np.array(series[-84:], dtype=float)
+    if recent.size < 8:
+        return max(float(np.std(recent)) if recent.size else 0.0, 0.1)
+
+    # Naive one-step residuals: yesterday as predictor for today.
+    abs_err = np.abs(recent[1:] - recent[:-1])
+    p80 = float(np.quantile(abs_err, 0.80)) if abs_err.size else 0.0
+
+    # Robust fallback based on MAD.
+    median_val = float(np.median(recent))
+    mad = float(np.median(np.abs(recent - median_val)))
+    robust_sigma = 1.4826 * mad
+
+    return max(p80, robust_sigma, 0.1)
+
+
+def _recent_pred_fallback(predictions: list[float], history_buffer: list[float], window: int = 3) -> float:
+    """Fallback lag value using recent predicted signal (or recent history if needed)."""
+    if predictions:
+        pred_recent = [float(v) for v in predictions[-window:] if np.isfinite(float(v)) and float(v) > 0.0]
+        if pred_recent:
+            return float(np.mean(pred_recent))
+
+    hist_recent = [float(v) for v in history_buffer[-window:] if np.isfinite(float(v)) and float(v) > 0.0]
+    if hist_recent:
+        return float(np.mean(hist_recent))
+
+    return 0.0
 
 
 @router.get("/options", response_model=ForecastOptionsResponse)
@@ -112,7 +156,20 @@ async def forecast_endpoint(payload: ForecastRequest, request: Request) -> Forec
     metadata = context.get("training_metadata") or {}
     wrmsse_meta = 0.0
     if isinstance(metadata, dict):
-        wrmsse_meta = float(metadata.get("wrmsse_score", 0.0) or 0.0)
+        raw_wrmsse = metadata.get("wrmsse_score")
+        if raw_wrmsse is not None:
+            wrmsse_meta = float(raw_wrmsse or 0.0)
+        else:
+            # Prefer WRMSSE-like proxies from metadata when exact WRMSSE is unavailable.
+            lgbm_metrics = metadata.get("lgbm_metrics") if isinstance(metadata.get("lgbm_metrics"), dict) else {}
+            wrmsse_approx = lgbm_metrics.get("WRMSSE_approx")
+            if wrmsse_approx is not None and np.isfinite(float(wrmsse_approx)):
+                wrmsse_meta = max(0.0, min(1.0, float(wrmsse_approx)))
+            else:
+                # Fallback to normalized MAPE only when value is sane (non-exploded).
+                mape = lgbm_metrics.get("MAPE")
+                if mape is not None and np.isfinite(float(mape)) and float(mape) <= 500.0:
+                    wrmsse_meta = max(0.0, min(1.0, float(mape) / 100.0))
 
     if lgbm_median is None or feature_cols is None:
         # Fallback to mock if models failed to load
@@ -278,12 +335,27 @@ async def forecast_endpoint(payload: ForecastRequest, request: Request) -> Forec
             X_day["is_month_end"] = 1 if current_date.day >= 28 else 0
         
         # B. Update lag/stat features from rolling history
+        # Fix lag fallback: missing/zero lag values are replaced by recent predicted mean.
+        lag_fallback = _recent_pred_fallback(raw_pred, rolling_buffer, window=3)
+
         if "lag_7" in X_day.columns:
-            X_day["lag_7"] = _safe_lag(rolling_buffer, 7)
+            lag_7_missing = len(rolling_buffer) < 7
+            lag_7 = _safe_lag(rolling_buffer, 7)
+            if lag_7_missing or lag_7 <= 0.0:
+                lag_7 = lag_fallback
+            X_day["lag_7"] = lag_7
         if "lag_14" in X_day.columns:
-            X_day["lag_14"] = _safe_lag(rolling_buffer, 14)
+            lag_14_missing = len(rolling_buffer) < 14
+            lag_14 = _safe_lag(rolling_buffer, 14)
+            if lag_14_missing or lag_14 <= 0.0:
+                lag_14 = lag_fallback
+            X_day["lag_14"] = lag_14
         if "lag_28" in X_day.columns:
-            X_day["lag_28"] = _safe_lag(rolling_buffer, 28)
+            lag_28_missing = len(rolling_buffer) < 28
+            lag_28 = _safe_lag(rolling_buffer, 28)
+            if lag_28_missing or lag_28 <= 0.0:
+                lag_28 = lag_fallback
+            X_day["lag_28"] = lag_28
         if "lag_56" in X_day.columns:
             X_day["lag_56"] = _safe_lag(rolling_buffer, 56)
         if "rolling_mean_7" in X_day.columns:
@@ -326,6 +398,13 @@ async def forecast_endpoint(payload: ForecastRequest, request: Request) -> Forec
 
     # 6. Convert model-space values to user-facing units and add time variation.
     horizon_scale = float(max(payload.horizon, 1))
+    recent_sales = [float(v) for v in historical_sales[-84:]] if historical_sales else []
+    nonzero_share = (
+        float(sum(1 for v in recent_sales if v > 0.0)) / float(len(recent_sales))
+        if recent_sales
+        else 0.0
+    )
+
     trend_base = float(trend[0]) if trend and trend[0] else 1.0
     scaled_pred: list[float] = []
     scaled_low: list[float] = []
@@ -355,6 +434,10 @@ async def forecast_endpoint(payload: ForecastRequest, request: Request) -> Forec
     if median_forecast > 0:
         level_adjust = max(0.5, min(8.0, target_level / median_forecast))
 
+    residual_half = _estimate_residual_half_width(recent_sales) * horizon_scale * level_adjust
+    is_active_item = recent_mean >= 0.5 and nonzero_share >= 0.35
+    is_food_item = payload.item_id.upper().startswith("FOODS_")
+
     points: list[ForecastPoint] = []
     floor_level = target_level * 0.12 if recent_mean > 0.1 else 0.0
     for i in range(payload.horizon):
@@ -362,8 +445,22 @@ async def forecast_endpoint(payload: ForecastRequest, request: Request) -> Forec
         seasonal_floor = floor_level * (0.8 + 0.4 * ((i % 7) / 6.0)) if floor_level > 0 else 0.0
 
         pred = max(scaled_pred[i] * level_adjust, seasonal_floor)
-        low = max(scaled_low[i] * level_adjust, seasonal_floor * 0.7)
-        high = max(scaled_high[i] * level_adjust, pred)
+        if is_active_item and is_food_item and i >= 14:
+            pred = max(pred, 10.0)
+
+        low_model = max(scaled_low[i] * level_adjust, seasonal_floor * 0.7)
+        high_model = max(scaled_high[i] * level_adjust, pred)
+        model_half = max((high_model - low_model) / 2.0, 0.0)
+
+        # Residual-based minimum spread plus capped relative spread for active SKUs.
+        min_half = max(residual_half * (0.65 + 0.02 * min(i, 14)), pred * 0.08)
+        max_half_ratio = 0.45 if is_active_item else 0.90
+        max_half = max(pred * max_half_ratio, min_half)
+        half_width = min(max(model_half, min_half), max_half)
+
+        low = max(pred - half_width, seasonal_floor * 0.7, 0.0)
+        high = pred + half_width
+
         points.append(
             ForecastPoint(
                 date=point_date,
@@ -379,6 +476,71 @@ async def forecast_endpoint(payload: ForecastRequest, request: Request) -> Forec
     ]
     mean_rw = float(np.mean(rel_widths)) if rel_widths else 0.0
     calibration_coverage = float(max(0.0, min(1.0, 1.0 - mean_rw / (1.0 + mean_rw))))
+
+    # 8. Last-period actuals for chart comparison and trend card.
+    last_period_actual_dates: list[str] = []
+    last_period_actual_units: list[float] = []
+    trend_vs_last_period_pct: float | str | None = None
+
+    if len(sku_data) > 0 and "units_sold" in sku_data.columns and "date" in sku_data.columns:
+        actual_tail = sku_data.sort("date").tail(payload.horizon)
+        if len(actual_tail) == payload.horizon:
+            raw_dates = actual_tail["date"].to_list()
+            raw_units = [float(v) for v in actual_tail["units_sold"].to_list()]
+            last_period_actual_dates = [pd.to_datetime(v).strftime("%Y-%m-%d") for v in raw_dates]
+            last_period_actual_units = raw_units
+
+            sum_actual = float(np.sum(last_period_actual_units))
+            sum_forecast = float(np.sum([p.predicted for p in points]))
+            avg_actual_per_day = sum_actual / float(max(payload.horizon, 1))
+            if sum_actual < 10.0 or avg_actual_per_day < 1.5:
+                trend_vs_last_period_pct = "insufficient_history"
+            elif sum_actual > 0.0:
+                trend_vs_last_period_pct = ((sum_forecast - sum_actual) / sum_actual) * 100.0
+
+    # 9. Seasonality context sentence using cold_start seasonal-index logic.
+    seasonality_month = int((last_date + timedelta(days=1)).month)
+    seasonality_category = ""
+    seasonality_index_source = "feature_store"
+    seasonality_context = ""
+
+    if "cat_id" in sku_data.columns:
+        non_null_cat = sku_data.select(pl.col("cat_id").drop_nulls())
+        if len(non_null_cat) > 0:
+            seasonality_category = str(non_null_cat.to_series()[-1]).upper()
+    if not seasonality_category:
+        seasonality_category = payload.item_id.split("_")[0].upper() if "_" in payload.item_id else payload.item_id.upper()
+
+    seasonal_index_map = context.get("cold_start_category_month_indices")
+    if not seasonal_index_map:
+        seasonal_source = fs_df if fs_df is not None and len(fs_df) > 0 else master
+        seasonal_index_map = _build_category_month_index_map(seasonal_source)
+        context["cold_start_category_month_indices"] = seasonal_index_map
+
+    if not _has_full_core_month_coverage(seasonal_index_map):
+        long_history_map = context.get("cold_start_category_month_indices_long")
+        if not long_history_map:
+            long_history_map = _build_raw_long_category_month_index_map(str(context.get("data_dir") or ""))
+            if long_history_map:
+                context["cold_start_category_month_indices_long"] = long_history_map
+        if long_history_map:
+            seasonal_index_map = long_history_map
+            seasonality_index_source = "m5_raw_long"
+
+    seasonality_index = _lookup_seasonal_index(seasonal_index_map, seasonality_category, seasonality_month)
+    month_name = date(2000, seasonality_month, 1).strftime("%B")
+    cat_label = seasonality_category.title()
+    delta_pct = (float(seasonality_index) - 1.0) * 100.0
+    if abs(delta_pct) <= 2.0:
+        seasonality_context = (
+            f"Historical pattern: {cat_label} demand in {month_name} is near the annual average based on M5 data."
+        )
+    else:
+        direction = "above" if delta_pct > 0 else "below"
+        seasonality_context = (
+            f"Historical pattern: {cat_label} demand in {month_name} averages {abs(delta_pct):.0f}% {direction} "
+            f"the annual mean based on M5 data."
+        )
 
     return ForecastResponse(
         item_id=payload.item_id,
@@ -396,4 +558,12 @@ async def forecast_endpoint(payload: ForecastRequest, request: Request) -> Forec
         model_used="lgbm+prophet",
         wrmsse_score=wrmsse_meta,
         calibration_coverage=calibration_coverage,
+        last_28_actual_dates=last_period_actual_dates,
+        last_28_actual=last_period_actual_units,
+        trend_vs_last_period_pct=trend_vs_last_period_pct,
+        seasonality_context=seasonality_context,
+        seasonality_index=float(seasonality_index),
+        seasonality_index_source=seasonality_index_source,
+        seasonality_category=seasonality_category,
+        seasonality_month=seasonality_month,
     )

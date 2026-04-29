@@ -204,6 +204,9 @@ export function ScenarioLab(): JSX.Element {
                                 <div className="pt-2 border-t-2 border-black/20">
                                     <p className="text-xs font-bold leading-relaxed">{data.ai_explanation}</p>
                                 </div>
+                                <p className="text-[11px] leading-relaxed font-bold text-black/70 border-t border-black/20 pt-2">
+                                    Price elasticity estimated from historical M5 price-quantity relationships. Interaction effects between scenarios are not modelled in this version.
+                                </p>
                             </div>
                         </div>
                     )}

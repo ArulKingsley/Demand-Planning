@@ -14,6 +14,14 @@ export type ForecastResponse = {
   wrmsse_score?: number;
   /** 0–1 score from relative forecast band width (narrower = higher) */
   calibration_coverage?: number;
+  last_28_actual_dates?: string[];
+  last_28_actual?: number[];
+  trend_vs_last_period_pct?: number | "insufficient_history" | null;
+  seasonality_context?: string;
+  seasonality_index?: number;
+  seasonality_index_source?: string;
+  seasonality_category?: string;
+  seasonality_month?: number;
 };
 
 export type ForecastOptionsItem = {
@@ -65,6 +73,9 @@ export type ColdStartResponse = {
   confidence_range: number[];
   similar_skus: Record<string, unknown>[];
   explanation: string;
+  seasonal_index?: number;
+  seasonal_index_source?: string;
+  base_estimate?: number;
 };
 
 export type DriversResponse = {
@@ -150,10 +161,14 @@ export const apiClient = {
 
   inventoryAlerts: (): Promise<{ alerts: InventoryAlert[] }> => request<{ alerts: InventoryAlert[] }>("/inventory/alerts"),
 
-  coldStart: (productAttributes: Record<string, unknown>, targetStartDate?: string): Promise<ColdStartResponse> =>
+  coldStart: (productAttributes: Record<string, unknown>, launchDate?: string): Promise<ColdStartResponse> =>
     request<ColdStartResponse>("/cold-start", {
       method: "POST",
-      body: JSON.stringify({ product_attributes: productAttributes, target_start_date: targetStartDate }),
+      body: JSON.stringify({
+        product_attributes: productAttributes,
+        launch_date: launchDate,
+        target_start_date: launchDate,
+      }),
     }),
 
 

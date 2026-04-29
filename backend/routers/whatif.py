@@ -7,7 +7,13 @@ import numpy as np
 import polars as pl
 from fastapi import APIRouter, Request, HTTPException
 
-from backend.runtime import ensure_master_df, ensure_feature_store, load_models
+from backend.runtime import ensure_master_df, ensure_feature_store
+from backend.routers.cold_start import (
+    _build_category_month_index_map,
+    _build_raw_long_category_month_index_map,
+    _has_full_core_month_coverage,
+    _lookup_seasonal_index,
+)
 from backend.routers.forecast import forecast_endpoint
 from backend.schemas import ForecastRequest, WhatIfRequest, WhatIfResponse, WhatIfForecast
 
@@ -15,6 +21,143 @@ from backend.schemas import ForecastRequest, WhatIfRequest, WhatIfResponse, What
 router = APIRouter(prefix="/what-if", tags=["what-if"])
 
 _TOP_LEVEL_CATEGORIES = {"FOODS", "HOBBIES", "HOUSEHOLD"}
+_CATEGORY_ELASTICITY_DEFAULTS = {
+    "FOODS": -0.65,
+    "HOBBIES": -1.25,
+    "HOUSEHOLD": -0.8,
+}
+_MIN_ELASTICITY_SAMPLES = 25
+
+
+def _coerce_float(value: object, default: float = 0.0) -> float:
+    try:
+        out = float(value)
+        if np.isfinite(out):
+            return out
+    except Exception:
+        pass
+    return default
+
+
+def _extract_top_level_category(item_id: str | None) -> str | None:
+    if not item_id:
+        return None
+    category = item_id.split("_", 1)[0].strip().upper()
+    return category if category in _TOP_LEVEL_CATEGORIES else None
+
+
+def _compute_category_elasticity_map(source_df: pl.DataFrame, store_id: str | None = None) -> dict[str, float]:
+    """Estimate per-category price elasticity from last-365-day category-day deltas.
+
+    elasticity = % change in sales / % change in price
+    """
+    result: dict[str, float] = dict(_CATEGORY_ELASTICITY_DEFAULTS)
+    if source_df is None or len(source_df) == 0:
+        return result
+
+    required_cols = {"cat_id", "item_id", "store_id", "date", "sell_price", "units_sold"}
+    if not required_cols.issubset(set(source_df.columns)):
+        return result
+
+    max_date = source_df["date"].max()
+    if max_date is None:
+        return result
+    cutoff_date = max_date - timedelta(days=365)
+
+    recent = (
+        source_df
+        .select(["cat_id", "item_id", "store_id", "date", "sell_price", "units_sold"])
+        .filter(
+            pl.col("cat_id").is_in(list(_TOP_LEVEL_CATEGORIES))
+            & (pl.col("date") >= cutoff_date)
+        )
+    )
+    if store_id:
+        recent = recent.filter(pl.col("store_id") == store_id)
+    if len(recent) == 0:
+        return result
+
+    for cat_id in _TOP_LEVEL_CATEGORIES:
+        cat_recent = recent.filter(pl.col("cat_id") == cat_id)
+        if len(cat_recent) == 0:
+            continue
+
+        # Aggregate all items to category-day totals before deriving percent changes.
+        daily = (
+            cat_recent
+            .group_by("date")
+            .agg(
+                pl.col("units_sold").sum().alias("units_sold"),
+                (pl.col("sell_price") * pl.col("units_sold")).sum().alias("weighted_price_numerator"),
+                pl.col("sell_price").mean().alias("mean_price"),
+            )
+            .with_columns(
+                pl.when(pl.col("units_sold") > 0)
+                .then(pl.col("weighted_price_numerator") / pl.col("units_sold"))
+                .otherwise(pl.col("mean_price"))
+                .alias("price")
+            )
+            .sort("date")
+            .select(["date", "units_sold", "price"])
+        )
+
+        if len(daily) < (_MIN_ELASTICITY_SAMPLES + 1):
+            continue
+
+        changes = (
+            daily
+            .with_columns(
+                pl.col("price").shift(1).alias("prev_price"),
+                pl.col("units_sold").shift(1).alias("prev_units_sold"),
+            )
+            .filter(
+                (pl.col("price") > 0)
+                & (pl.col("prev_price") > 0)
+                & (pl.col("units_sold") >= 0)
+                & (pl.col("prev_units_sold") > 0)
+            )
+            .with_columns(
+                ((pl.col("price") - pl.col("prev_price")) / pl.col("prev_price")).alias("price_change_pct"),
+                ((pl.col("units_sold") - pl.col("prev_units_sold")) / pl.col("prev_units_sold")).alias("sales_change_pct"),
+            )
+            .filter(pl.col("price_change_pct").abs() >= 0.001)
+        )
+
+        if len(changes) < _MIN_ELASTICITY_SAMPLES:
+            continue
+
+        price_changes = np.array(changes["price_change_pct"].to_list(), dtype=float)
+        sales_changes = np.array(changes["sales_change_pct"].to_list(), dtype=float)
+
+        denom = float(np.sum(price_changes * price_changes))
+        if denom <= 1e-9:
+            continue
+
+        coeff = float(np.sum(price_changes * sales_changes) / denom)
+        coeff = min(coeff, -0.05)
+        result[cat_id] = float(np.clip(coeff, -3.0, -0.05))
+
+    return result
+
+
+def _get_category_elasticity_map(
+    context: dict,
+    source_df: pl.DataFrame,
+    store_id: str | None,
+) -> dict[str, float]:
+    cache_key = (store_id or "").strip().upper() or "__ALL__"
+    cached_by_store = context.get("whatif_category_elasticity_map_by_store")
+    if not isinstance(cached_by_store, dict):
+        cached_by_store = {}
+
+    cached = cached_by_store.get(cache_key)
+    if isinstance(cached, dict) and all(cat in cached for cat in _TOP_LEVEL_CATEGORIES):
+        return {cat: _coerce_float(cached.get(cat), _CATEGORY_ELASTICITY_DEFAULTS[cat]) for cat in _TOP_LEVEL_CATEGORIES}
+
+    computed = _compute_category_elasticity_map(source_df, store_id=store_id)
+    cached_by_store[cache_key] = dict(computed)
+    context["whatif_category_elasticity_map_by_store"] = cached_by_store
+    return computed
 
 
 def _scenario_multiplier_for_day(
@@ -22,6 +165,7 @@ def _scenario_multiplier_for_day(
     day_index: int,
     horizon: int,
     old_price: float,
+    price_elasticity: float,
 ) -> tuple[float, bool]:
     """Compute multiplicative scenario adjustment for one forecast day."""
     multiplier = 1.0
@@ -33,14 +177,20 @@ def _scenario_multiplier_for_day(
             continue
 
         if scenario.type == "price_change":
-            change_pct = scenario.params.get("change_pct", 0)
+            change_pct = _coerce_float(scenario.params.get("change_pct", 0.0), 0.0)
             new_price = scenario.params.get("new_price")
             if new_price is None:
                 new_price = old_price * (1.0 + change_pct / 100.0)
+            else:
+                new_price = _coerce_float(new_price, old_price)
 
             if old_price > 0:
-                delta = (float(new_price) - old_price) / old_price
-                multiplier *= (1.0 - delta * 2.0)
+                price_change_pct = (float(new_price) - old_price) / old_price
+            else:
+                price_change_pct = change_pct / 100.0
+
+            price_multiplier = 1.0 + (price_elasticity * price_change_pct)
+            multiplier *= max(price_multiplier, 0.0)
             adjusted = True
         elif scenario.type == "promotion":
             multiplier *= 1.30
@@ -56,6 +206,8 @@ def _category_what_if(
     payload: WhatIfRequest,
     cat_id: str,
     source_df: pl.DataFrame,
+    context: dict,
+    category_elasticity_map: dict[str, float],
 ) -> WhatIfResponse:
     """Run what-if simulation at category level (aggregated across all items)."""
     cat_df = source_df.filter((pl.col("cat_id") == cat_id) & (pl.col("store_id") == payload.store_id)).sort("date")
@@ -100,6 +252,26 @@ def _category_what_if(
     price_series = [float(v or 0.0) for v in daily["sell_price"].to_list()]
     valid_prices = [p for p in price_series if np.isfinite(p) and p > 0]
     old_price = float(np.mean(valid_prices[-14:])) if valid_prices else 1.0
+    category_elasticity = float(
+        category_elasticity_map.get(cat_id, _CATEGORY_ELASTICITY_DEFAULTS.get(cat_id, -1.0))
+    )
+
+    # Reuse Forecast/Cold-start month-season index so What-If preserves macro seasonality.
+    seasonality_index_source = "feature_store"
+    seasonal_index_map = context.get("cold_start_category_month_indices")
+    if not seasonal_index_map:
+        seasonal_index_map = _build_category_month_index_map(source_df)
+        context["cold_start_category_month_indices"] = seasonal_index_map
+
+    if not _has_full_core_month_coverage(seasonal_index_map):
+        long_history_map = context.get("cold_start_category_month_indices_long")
+        if not long_history_map:
+            long_history_map = _build_raw_long_category_month_index_map(str(context.get("data_dir") or ""))
+            if long_history_map:
+                context["cold_start_category_month_indices_long"] = long_history_map
+        if long_history_map:
+            seasonal_index_map = long_history_map
+            seasonality_index_source = "m5_raw_long"
 
     dates: list[str] = []
     baseline_pred: list[float] = []
@@ -116,13 +288,20 @@ def _category_what_if(
 
         base = weekday_means.get(day.weekday(), overall_mean)
         drift = 1.0 + (trend_ratio - 1.0) * ((i + 1) / max(payload.horizon, 1))
-        base_pred = max(float(base * drift), 0.0)
+        month_seasonality = _lookup_seasonal_index(seasonal_index_map, cat_id, day.month)
+        base_pred = max(float(base * drift * month_seasonality), 0.0)
 
         baseline_pred.append(base_pred)
         baseline_low.append(max(base_pred * 0.82, 0.0))
         baseline_high.append(max(base_pred * 1.18, base_pred))
 
-        multiplier, adjusted = _scenario_multiplier_for_day(payload.scenarios, i, payload.horizon, old_price)
+        multiplier, adjusted = _scenario_multiplier_for_day(
+            payload.scenarios,
+            i,
+            payload.horizon,
+            old_price,
+            category_elasticity,
+        )
         scenario_pred.append(max(base_pred * multiplier, 0.0))
         scenario_low.append(max(baseline_low[i] * multiplier, 0.0))
         scenario_high.append(max(baseline_high[i] * multiplier, scenario_pred[i]))
@@ -134,9 +313,12 @@ def _category_what_if(
     total_scen = sum(scenario_pred)
     growth = ((total_scen / total_base) - 1.0) * 100 if total_base > 0 else 0.0
 
-    from backend.runtime import estimate_elasticity, find_optimal_price
-    elasticity = estimate_elasticity(price_series, sales_series)
-    opt_price = find_optimal_price(old_price, float(np.mean(sales_series[-28:])) if sales_series else 0.0, elasticity)
+    from backend.runtime import find_optimal_price
+    opt_price = find_optimal_price(
+        old_price,
+        float(np.mean(sales_series[-28:])) if sales_series else 0.0,
+        category_elasticity,
+    )
 
     if growth > 5:
         recommendation = "stock_up"
@@ -149,7 +331,8 @@ def _category_what_if(
     ai_explanation = (
         f"For {cat_id} in {payload.store_id}, scenario demand changes by {growth:.1f}% over {payload.horizon} days. "
         f"Baseline total: {total_base:.0f} units; Scenario total: {total_scen:.0f} units. "
-        f"Estimated elasticity: {elasticity:.2f}. "
+        f"Estimated elasticity: {category_elasticity:.2f}. "
+        f"Seasonality source: {seasonality_index_source}. "
         f"Recommendation: {recommendation.upper().replace('_', ' ')}."
     )
 
@@ -177,7 +360,7 @@ def _category_what_if(
         ai_explanation=ai_explanation,
         recommendation=recommendation,
         optimal_price=round(opt_price, 2),
-        elasticity_score=round(elasticity, 2),
+        elasticity_score=round(category_elasticity, 2),
     )
 
 
@@ -188,18 +371,12 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
     master = ensure_master_df(request)
     fs_df = ensure_feature_store(request)
     context = request.app.state.context
-    
-    # Lazy-load models if needed
-    if context.get("lgbm_median") is None:
-        load_models(context)
-    
-    model = context.get("lgbm_median")
-    model_low = context.get("lgbm_low")
-    model_high = context.get("lgbm_high")
-    feature_cols = context.get("feature_columns")
 
     if master is None or fs_df is None:
         raise HTTPException(status_code=500, detail="System initializing or feature store missing.")
+
+    elasticity_source_df = fs_df if fs_df is not None and len(fs_df) > 0 else master
+    category_elasticity_map = _get_category_elasticity_map(context, elasticity_source_df, payload.store_id)
 
     requested_cat = (payload.cat_id or "").strip().upper()
     if not requested_cat and payload.item_id and payload.item_id.upper() in _TOP_LEVEL_CATEGORIES:
@@ -207,7 +384,7 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
 
     if requested_cat:
         source_for_category = fs_df if fs_df is not None and len(fs_df) > 0 else master
-        return _category_what_if(payload, requested_cat, source_for_category)
+        return _category_what_if(payload, requested_cat, source_for_category, context, category_elasticity_map)
 
     if not payload.item_id:
         raise HTTPException(status_code=400, detail="Provide item_id for item-level what-if or cat_id for category mode.")
@@ -262,98 +439,44 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
     else:
         historical_sales = [float(v) for v in baseline_predicted if v is not None]
 
+    item_cat = None
+    if len(sku_master) > 0 and "cat_id" in sku_master.columns:
+        item_cat = str(sku_master["cat_id"].tail(1)[0] or "").upper()
+    if (not item_cat) and len(sku_features) > 0 and "cat_id" in sku_features.columns:
+        item_cat = str(sku_features["cat_id"].tail(1)[0] or "").upper()
+    if not item_cat:
+        item_cat = _extract_top_level_category(payload.item_id)
+
+    elasticity = float(category_elasticity_map.get(item_cat or "", -1.0))
+
     if not historical_sales:
         historical_sales = [0.0]
-
-    rolling_buffer = list(historical_sales[-28:]) if len(historical_sales) >= 28 else list(historical_sales)
 
     scenario_preds: list[float] = []
     scenario_low: list[float] = []
     scenario_high: list[float] = []
     adjusted_days: list[int] = []
 
-    # If this item/store has no feature rows, apply scenario multipliers directly to baseline.
-    if len(sku_features) == 0 or model is None or not feature_cols:
-        for i in range(payload.horizon):
-            base_pred = float(baseline_predicted[i]) if i < len(baseline_predicted) else float(baseline_predicted[-1])
-            base_low = float(baseline_lower[i]) if i < len(baseline_lower) else base_pred * 0.8
-            base_high = float(baseline_upper[i]) if i < len(baseline_upper) else base_pred * 1.2
+    # Keep scenario outputs anchored to Forecast baseline so seasonal shape is preserved.
+    for i in range(payload.horizon):
+        base_pred = float(baseline_predicted[i]) if i < len(baseline_predicted) else float(baseline_predicted[-1])
+        base_low = float(baseline_lower[i]) if i < len(baseline_lower) else base_pred * 0.8
+        base_high = float(baseline_upper[i]) if i < len(baseline_upper) else base_pred * 1.2
 
-            multiplier, adjusted = _scenario_multiplier_for_day(payload.scenarios, i, payload.horizon, old_price)
-            scenario_preds.append(max(base_pred * multiplier, 0.0))
-            scenario_low.append(max(base_low * multiplier, 0.0))
-            scenario_high.append(max(base_high * multiplier, 0.0))
-            if adjusted:
-                adjusted_days.append(i)
-    else:
-        # Use pre-computed Feature Store row for recursive scenario simulation.
-        base_X = sku_features.tail(1).select(feature_cols).to_pandas()
-        for c in ["item_id", "store_id", "dept_id", "cat_id"]:
-            if c in base_X.columns:
-                base_X[c] = base_X[c].astype("category")
+        multiplier, adjusted = _scenario_multiplier_for_day(
+            payload.scenarios,
+            i,
+            payload.horizon,
+            old_price,
+            elasticity,
+        )
+        pred = max(base_pred * multiplier, 0.0)
 
-        current_date = last_date
-        for i in range(payload.horizon):
-            current_date += timedelta(days=1)
-            X_day = base_X.copy()
-
-            if "day_of_week" in X_day.columns:
-                X_day["day_of_week"] = current_date.weekday()
-            if "week_of_year" in X_day.columns:
-                X_day["week_of_year"] = current_date.isocalendar()[1]
-            if "day_of_month" in X_day.columns:
-                X_day["day_of_month"] = current_date.day
-            if "month" in X_day.columns:
-                X_day["month"] = current_date.month
-            if "is_weekend" in X_day.columns:
-                X_day["is_weekend"] = 1 if current_date.weekday() >= 5 else 0
-
-            stats_buffer = rolling_buffer if rolling_buffer else [0.0]
-            if "lag_7" in X_day.columns:
-                X_day["lag_7"] = float(np.mean(stats_buffer[-7:])) if len(stats_buffer) >= 7 else float(np.mean(stats_buffer))
-            if "lag_14" in X_day.columns:
-                X_day["lag_14"] = float(np.mean(stats_buffer[-14:])) if len(stats_buffer) >= 14 else float(np.mean(stats_buffer))
-            if "lag_28" in X_day.columns:
-                X_day["lag_28"] = float(np.mean(stats_buffer[-28:])) if len(stats_buffer) >= 28 else float(np.mean(stats_buffer))
-            if "rolling_mean_7" in X_day.columns:
-                X_day["rolling_mean_7"] = float(np.mean(stats_buffer[-7:])) if len(stats_buffer) >= 7 else float(np.mean(stats_buffer))
-            if "rolling_mean_28" in X_day.columns:
-                X_day["rolling_mean_28"] = float(np.mean(stats_buffer[-28:])) if len(stats_buffer) >= 28 else float(np.mean(stats_buffer))
-
-            multiplier, adjusted = _scenario_multiplier_for_day(payload.scenarios, i, payload.horizon, old_price)
-
-            # Apply direct feature override for price scenarios when possible.
-            if any(s.type == "price_change" for s in payload.scenarios):
-                for scenario in payload.scenarios:
-                    if scenario.type != "price_change":
-                        continue
-                    start_day = scenario.params.get("start_day", 0)
-                    end_day = scenario.params.get("end_day", payload.horizon - 1)
-                    if i < start_day or i > end_day:
-                        continue
-
-                    change_pct = scenario.params.get("change_pct", 0)
-                    new_price = scenario.params.get("new_price")
-                    if new_price is None:
-                        new_price = old_price * (1.0 + change_pct / 100.0)
-                    if "sell_price" in X_day.columns:
-                        X_day["sell_price"] = new_price
-                    if "price_change_pct" in X_day.columns:
-                        X_day["price_change_pct"] = change_pct / 100.0
-
-            pred = model.predict(X_day)[0] * multiplier
-            pred = max(float(pred), 0.0)
-
-            pred_l = model_low.predict(X_day)[0] * multiplier if model_low else pred * 0.8
-            pred_h = model_high.predict(X_day)[0] * multiplier if model_high else pred * 1.2
-
-            scenario_preds.append(pred)
-            scenario_low.append(max(float(pred_l), 0.0))
-            scenario_high.append(max(float(pred_h), 0.0))
-            if adjusted:
-                adjusted_days.append(i)
-
-            rolling_buffer.append(pred)
+        scenario_preds.append(pred)
+        scenario_low.append(max(base_low * multiplier, 0.0))
+        scenario_high.append(max(base_high * multiplier, pred))
+        if adjusted:
+            adjusted_days.append(i)
 
     # 3. Calculate Differences
     diffs = [s - b for s, b in zip(scenario_preds, baseline_predicted)]
@@ -362,9 +485,7 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
     growth = ((total_scen / total_base) - 1.0) * 100 if total_base > 0 else 0.0
 
     # 4. Price Optimization (Level 3 Upgrade)
-    from backend.runtime import estimate_elasticity, find_optimal_price
-    hist_prices = sku_master["sell_price"].to_list() if "sell_price" in sku_master.columns else [old_price] * len(historical_sales)
-    elasticity = estimate_elasticity(hist_prices, historical_sales)
+    from backend.runtime import find_optimal_price
     opt_price = find_optimal_price(old_price, float(np.mean(historical_sales[-28:])), elasticity)
 
     # 5. Generate recommendation
@@ -381,7 +502,7 @@ async def what_if_endpoint(payload: WhatIfRequest, request: Request) -> WhatIfRe
         f"Under the {', '.join(scenario_types)} scenario(s), total demand is projected to change by "
         f"{growth:.1f}% over the {payload.horizon}-day horizon. "
         f"Baseline total: {total_base:.0f} units, Scenario total: {total_scen:.0f} units. "
-        f"Estimated Price Elasticity: {elasticity:.2f}. "
+        f"Category Price Elasticity ({item_cat or 'UNKNOWN'}): {elasticity:.2f}. "
         f"{'Price optimization suggests target: $' + f'{opt_price:.2f}' if 'price_change' in scenario_types else ''} "
         f"Recommendation: {recommendation.upper().replace('_', ' ')}."
     )

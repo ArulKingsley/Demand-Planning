@@ -1,26 +1,39 @@
 import { useEffect, useMemo, useState } from "react";
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { CartesianGrid, Line, LineChart, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { formatItemName, formatStoreName } from "../utils/formatters";
 import { apiClient, ForecastOptionsItem, ForecastPoint } from "../api/client";
+
+function formatDayMonth(dateIso: string): string {
+  const dt = new Date(`${dateIso}T00:00:00`);
+  return dt.toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+}
 
 export function ForecastView(): JSX.Element {
   const [itemId, setItemId] = useState("FOODS_1_001");
   const [storeId, setStoreId] = useState("CA_1");
   const [data, setData] = useState<ForecastPoint[]>([]);
+  const [actualHistory, setActualHistory] = useState<number[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [wrmsse, setWrmsse] = useState<number | null>(null);
-  const [intervalSharpness, setIntervalSharpness] = useState<number | null>(null);
+  const [trendVsLastPeriodPct, setTrendVsLastPeriodPct] = useState<number | "insufficient_history" | null>(null);
+  const [seasonalityContext, setSeasonalityContext] = useState<string>("");
   const [options, setOptions] = useState<ForecastOptionsItem[]>([]);
+
+  const hasActualHistory = useMemo(
+    () => actualHistory.length === data.length && actualHistory.length > 0,
+    [actualHistory, data.length],
+  );
 
   const chartData = useMemo(
     () =>
       data
-        .map((row) => ({
-          dateLabel: row.date.slice(5),
+        .map((row, idx) => ({
+          date: row.date,
           predicted: Number(row.predicted),
           lower_bound: Number(row.lower_bound),
           upper_bound: Number(row.upper_bound),
+          actual_last_28: hasActualHistory ? Number(actualHistory[idx]) : null,
+          isWeekend: [0, 6].includes(new Date(`${row.date}T00:00:00`).getDay()),
         }))
         .filter(
           (row) =>
@@ -28,8 +41,63 @@ export function ForecastView(): JSX.Element {
             && Number.isFinite(row.lower_bound)
             && Number.isFinite(row.upper_bound),
         ),
-    [data],
+    [actualHistory, data, hasActualHistory],
   );
+
+  const weekendRanges = useMemo(() => {
+    const ranges: Array<{ x1: string; x2: string }> = [];
+    let currentStart: string | null = null;
+
+    for (let i = 0; i < chartData.length; i += 1) {
+      const row = chartData[i];
+      if (row.isWeekend && currentStart === null) {
+        currentStart = row.date;
+      }
+
+      const next = chartData[i + 1];
+      if (currentStart !== null && (!next || !next.isWeekend)) {
+        ranges.push({ x1: currentStart, x2: row.date });
+        currentStart = null;
+      }
+    }
+
+    return ranges;
+  }, [chartData]);
+
+  const summaryStats = useMemo(() => {
+    if (chartData.length === 0) {
+      return null;
+    }
+
+    const forecastValues = chartData.map((row) => row.predicted);
+    const totalForecast = forecastValues.reduce((sum, v) => sum + v, 0);
+    const dailyAverage = totalForecast / forecastValues.length;
+    const peak = chartData.reduce((best, row) => (row.predicted > best.predicted ? row : best), chartData[0]);
+
+    let trendText = "— No history";
+    let trendClass = "text-gray-500";
+    if (trendVsLastPeriodPct === "insufficient_history") {
+      trendText = "— Low history";
+    } else if (hasActualHistory && typeof trendVsLastPeriodPct === "number" && Number.isFinite(trendVsLastPeriodPct)) {
+      const rounded = Math.round(Math.abs(trendVsLastPeriodPct));
+      if (trendVsLastPeriodPct >= 0) {
+        trendText = `▲ +${rounded}%`;
+        trendClass = "text-green-700";
+      } else {
+        trendText = `▼ -${rounded}%`;
+        trendClass = "text-red-700";
+      }
+    }
+
+    return {
+      totalForecast,
+      dailyAverage,
+      peakDate: peak.date,
+      peakValue: peak.predicted,
+      trendText,
+      trendClass,
+    };
+  }, [chartData, hasActualHistory, trendVsLastPeriodPct]);
 
   const itemOptions = useMemo(
     () => options.map((o) => o.item_id),
@@ -47,9 +115,26 @@ export function ForecastView(): JSX.Element {
     try {
       const response = await apiClient.forecast(itemId, storeId, 28);
       setData(response.points);
-      setWrmsse(response.wrmsse_score ?? null);
-      setIntervalSharpness(response.calibration_coverage ?? null);
+
+      const actualSeries = (response.last_28_actual ?? [])
+        .map((v) => Number(v))
+        .filter((v) => Number.isFinite(v));
+      setActualHistory(actualSeries.length === response.points.length ? actualSeries : []);
+
+      if (
+        response.trend_vs_last_period_pct === "insufficient_history"
+        || (typeof response.trend_vs_last_period_pct === "number" && Number.isFinite(response.trend_vs_last_period_pct))
+      ) {
+        setTrendVsLastPeriodPct(response.trend_vs_last_period_pct);
+      } else {
+        setTrendVsLastPeriodPct(null);
+      }
+      setSeasonalityContext(response.seasonality_context ?? "");
     } catch (err) {
+      setData([]);
+      setActualHistory([]);
+      setTrendVsLastPeriodPct(null);
+      setSeasonalityContext("");
       if (err instanceof Error && err.message.includes("404")) {
         setError("DATA NOT FOUND: We don't have enough history for this specific SKU + Store combo yet.");
       } else {
@@ -106,34 +191,12 @@ export function ForecastView(): JSX.Element {
           <p className="text-black/60 font-bold uppercase tracking-widest text-xs">
             Expected units with upper / lower band (next {28} days)
           </p>
-          {(wrmsse !== null || intervalSharpness !== null) && (
-            <div className="mt-4 flex flex-col sm:flex-row gap-3 max-w-xl w-full">
-              {wrmsse !== null && (
-                <div className="flex items-center gap-3 border-2 border-black p-2 bg-[#f1f5f9] flex-1 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]">
-                  <span className="font-black text-[10px] uppercase whitespace-nowrap">Model error (proxy)</span>
-                  <div className="h-4 flex-1 border-2 border-black bg-white relative overflow-hidden">
-                    <div
-                      className="absolute top-0 left-0 h-full border-r-2 border-black bg-green-600"
-                      style={{ width: `${Math.min(100, (1 - Math.min(wrmsse, 0.99)) * 100)}%` }}
-                    />
-                  </div>
-                  <span className="font-black text-sm">{wrmsse.toFixed(2)}</span>
-                </div>
-              )}
-              {intervalSharpness !== null && (
-                <div className="flex items-center gap-3 border-2 border-black p-2 bg-white flex-1 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)]">
-                  <span className="font-black text-[10px] uppercase whitespace-nowrap">Interval sharpness</span>
-                  <div className="h-4 flex-1 border-2 border-black bg-[#f1f5f9] relative overflow-hidden">
-                    <div
-                      className="absolute top-0 left-0 h-full border-r-2 border-black bg-[#FFC900]"
-                      style={{ width: `${Math.min(100, intervalSharpness * 100)}%` }}
-                    />
-                  </div>
-                  <span className="font-black text-sm">{(intervalSharpness * 100).toFixed(0)}%</span>
-                </div>
-              )}
-            </div>
-          )}
+          <p className="text-[11px] font-bold tracking-wide text-black/50 mt-2">
+            Model: LightGBM + Prophet ensemble · Trained on M5 Walmart dataset · 28-day horizon
+          </p>
+          <p className="text-[11px] font-bold tracking-wide text-black/50">
+            Solid line = expected demand · Dashed lines = 95% confidence interval
+          </p>
         </div>
 
         <div className="flex flex-wrap gap-4 w-full xl:w-auto items-end">
@@ -191,6 +254,51 @@ export function ForecastView(): JSX.Element {
         </div>
       )}
 
+      {summaryStats && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+          <div className="border-4 border-black bg-[#FFC900] p-4 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)]">
+            <p className="text-[10px] font-black uppercase tracking-widest text-black/70">Total Forecast</p>
+            <p className="text-2xl font-black text-black leading-tight mt-2">
+              {Math.round(summaryStats.totalForecast).toLocaleString()} units
+            </p>
+          </div>
+          <div className="border-4 border-black bg-white p-4 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)]">
+            <p className="text-[10px] font-black uppercase tracking-widest text-black/70">Daily Average</p>
+            <p className="text-2xl font-black text-black leading-tight mt-2">
+              {Math.round(summaryStats.dailyAverage).toLocaleString()} units/day
+            </p>
+          </div>
+          <div className="border-4 border-black bg-white p-4 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)]">
+            <p className="text-[10px] font-black uppercase tracking-widest text-black/70">Peak Day</p>
+            <p className="text-2xl font-black text-black leading-tight mt-2">
+              {formatDayMonth(summaryStats.peakDate)} — {Math.round(summaryStats.peakValue).toLocaleString()} units
+            </p>
+          </div>
+          <div className="border-4 border-black bg-[#f8fafc] p-4 shadow-[3px_3px_0px_0px_rgba(0,0,0,1)]">
+            <p className="text-[10px] font-black uppercase tracking-widest text-black/70 flex items-center gap-1">
+              <span>Trend vs Last Period</span>
+              <span className="group relative inline-flex cursor-help">
+                <span
+                  className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-black/30 text-[9px] font-black text-black/60"
+                  aria-label="Trend vs Last Period info"
+                >
+                  i
+                </span>
+                <span
+                  role="tooltip"
+                  className="pointer-events-none absolute left-1/2 top-full z-20 mt-1 w-72 -translate-x-1/2 border-2 border-black bg-white px-2 py-1 text-[10px] font-bold normal-case tracking-normal text-black/80 opacity-0 shadow-[2px_2px_0px_0px_rgba(0,0,0,1)] transition-opacity duration-150 group-hover:opacity-100"
+                >
+                  Compares total forecast demand against actual sales in the previous 28 days. Shown only when sufficient sales history exists.
+                </span>
+              </span>
+            </p>
+            <p className={`text-2xl font-black leading-tight mt-2 ${summaryStats.trendClass}`}>
+              {summaryStats.trendText}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Brutalist Chart Container */}
       <div className="flex-1 min-h-[350px] w-full relative">
         {loading && data.length === 0 && (
@@ -206,23 +314,88 @@ export function ForecastView(): JSX.Element {
           </div>
         )}
 
+        <div className="mb-2 flex flex-wrap items-center gap-4 text-[11px] font-black uppercase tracking-wide text-black/70">
+          <span className="inline-flex items-center gap-2">
+            <span className="h-0.5 w-6 bg-black" />
+            Forecast
+          </span>
+          <span className="inline-flex items-center gap-2">
+            <span className="h-0 w-6 border-t-[3px] border-dashed border-black" />
+            Upper/Lower Band
+          </span>
+          {hasActualHistory && (
+            <span className="inline-flex items-center gap-2">
+              <span className="h-0 w-6 border-t-[3px] border-dashed border-[#6b7280]" />
+              Last 28 Days Actual
+            </span>
+          )}
+          <span className="inline-flex items-center gap-2">
+            <span className="h-3 w-5 border border-[#D4C770] bg-[#FEF9C3]/60" />
+            Weekend
+          </span>
+        </div>
+
         <div className="h-[380px] w-full">
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={chartData} margin={{ top: 20, right: 10, left: -20, bottom: 0 }}>
+            <LineChart data={chartData} margin={{ top: 20, right: 16, left: 24, bottom: 0 }}>
+              {weekendRanges.map((range) => (
+                <ReferenceArea
+                  key={`weekend-${range.x1}-${range.x2}`}
+                  x1={range.x1}
+                  x2={range.x2}
+                  ifOverflow="extendDomain"
+                  strokeOpacity={0}
+                  fill="#FEF9C3"
+                  fillOpacity={0.3}
+                />
+              ))}
               <CartesianGrid strokeDasharray="0" stroke="#000" vertical={false} strokeWidth={1} />
-              <XAxis dataKey="dateLabel" stroke="#000" tick={{ fill: "#000", fontWeight: 800 }} axisLine={{ strokeWidth: 4 }} tickLine={{ strokeWidth: 2 }} dy={10} />
-              <YAxis stroke="#000" tick={{ fill: "#000", fontWeight: 800 }} axisLine={{ strokeWidth: 4 }} tickLine={{ strokeWidth: 2 }} dx={-10} />
+              <XAxis
+                dataKey="date"
+                tickFormatter={(value: string) => value.slice(5)}
+                stroke="#000"
+                tick={{ fill: "#000", fontWeight: 800 }}
+                axisLine={{ strokeWidth: 4 }}
+                tickLine={{ strokeWidth: 2 }}
+                dy={10}
+              />
+              <YAxis
+                stroke="#000"
+                width={78}
+                tick={{ fill: "#000", fontWeight: 800 }}
+                axisLine={{ strokeWidth: 4 }}
+                tickLine={{ strokeWidth: 2 }}
+                tickFormatter={(value: number) => Math.round(Number(value)).toLocaleString()}
+              />
               <Tooltip
                 contentStyle={{ backgroundColor: "#FFC900", border: "4px solid #000", borderRadius: "0", color: "#000", fontWeight: "900", boxShadow: "4px 4px 0px 0px rgba(0,0,0,1)" }}
                 itemStyle={{ color: "#000", fontWeight: "800" }}
+                labelFormatter={(value: string | number) => formatDayMonth(String(value))}
               />
-              <Area type="step" name="Upper Limit" dataKey="upper_bound" stroke="#000" strokeWidth={3} fill="#f1f5f9" />
-              <Area type="step" name="Safe Stock" dataKey="lower_bound" stroke="#000" strokeWidth={3} fill="#FFC900" fillOpacity={0.8} />
-              <Area type="step" name="Estimated Baseline" dataKey="predicted" stroke="#000" strokeWidth={5} fill="#fff" activeDot={{ r: 8, fill: "#FFC900", stroke: "#000", strokeWidth: 4 }} />
-            </AreaChart>
+              {hasActualHistory && (
+                <Line
+                  type="monotone"
+                  name="Last 28 Days Actual"
+                  dataKey="actual_last_28"
+                  stroke="#6b7280"
+                  strokeWidth={3}
+                  strokeDasharray="8 5"
+                  dot={false}
+                />
+              )}
+              <Line type="monotone" name="Upper Limit (dotted)" dataKey="upper_bound" stroke="#000" strokeWidth={3} strokeDasharray="6 6" dot={false} />
+              <Line type="monotone" name="Lower Limit (dotted)" dataKey="lower_bound" stroke="#4b5563" strokeWidth={3} strokeDasharray="2 4" dot={false} />
+              <Line type="monotone" name="Estimated Baseline" dataKey="predicted" stroke="#000" strokeWidth={5} dot={false} activeDot={{ r: 8, fill: "#FFC900", stroke: "#000", strokeWidth: 4 }} />
+            </LineChart>
           </ResponsiveContainer>
         </div>
       </div>
+
+      {seasonalityContext && (
+        <p className="text-sm font-bold text-black/65 border-t-2 border-black pt-3">
+          {seasonalityContext}
+        </p>
+      )}
     </div>
   );
 }

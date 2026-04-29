@@ -53,6 +53,16 @@ class ForecastResponse(BaseModel):
         description="Interval sharpness score (0-1): narrower predicted bands vs point forecast score higher",
     )
 
+    # Additive insights for richer Demand Forecast tab.
+    last_28_actual_dates: list[str] = []
+    last_28_actual: list[float] = []
+    trend_vs_last_period_pct: float | Literal["insufficient_history"] | None = None
+    seasonality_context: str = ""
+    seasonality_index: float = 1.0
+    seasonality_index_source: str = ""
+    seasonality_category: str = ""
+    seasonality_month: int = 0
+
 
 class ForecastOptionsItem(BaseModel):
     """Supported store options for one item in the forecast UI."""
@@ -103,6 +113,8 @@ class ColdStartRequest(BaseModel):
     price: float | None = None
     description: str | None = None
     product_attributes: dict[str, Any] | None = None # Support old attribute dict
+    launch_date: date | None = None
+    target_start_date: date | None = None
 
 
 class ColdStartResponse(BaseModel):
@@ -117,6 +129,9 @@ class ColdStartResponse(BaseModel):
     similar_skus: list[dict[str, Any]] = []
     ai_explanation: str = ""
     method: str = "similarity_bootstrap"
+    seasonal_index: float = 1.0
+    seasonal_index_source: str = "feature_store"
+    base_estimate: float = 0.0
     
     # 2. Legacy Support
     estimate: float = 0.0

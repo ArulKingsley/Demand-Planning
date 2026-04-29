@@ -3,6 +3,32 @@ import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YA
 import { apiClient } from "../api/client";
 import { formatCatName, formatDeptName, formatStoreName } from "../utils/formatters";
 
+function detectLaunchSeason(dateValue: string): string {
+  if (!dateValue) {
+    return "Unknown";
+  }
+
+  const parsed = new Date(dateValue);
+  if (Number.isNaN(parsed.getTime())) {
+    return "Unknown";
+  }
+
+  const month = parsed.getMonth() + 1;
+  if (month === 11 || month === 12) {
+    return "Pre-Holiday Peak";
+  }
+  if (month === 1 || month === 2) {
+    return "Post-Holiday Slowdown";
+  }
+  if (month >= 6 && month <= 8) {
+    return "Summer Period";
+  }
+  if (month >= 3 && month <= 5) {
+    return "Spring Ramp-Up";
+  }
+  return "Back-to-School and Autumn Demand";
+}
+
 export function ColdStartTab(): JSX.Element {
   const [catId, setCatId] = useState("FOODS");
   const [deptId, setDeptId] = useState("FOODS_1");
@@ -11,6 +37,10 @@ export function ColdStartTab(): JSX.Element {
   const [launchDate, setLaunchDate] = useState(new Date().toISOString().split('T')[0]);
   const [result, setResult] = useState<{ estimate: number; confidence_range: number[]; explanation: string } | null>(null);
   const [loading, setLoading] = useState(false);
+  const launchSeason = detectLaunchSeason(launchDate);
+  const estimatePerDay = result?.estimate ?? 0;
+  const estimatePerWeek = estimatePerDay * 7;
+  const estimatePerMonth = estimatePerDay * 30;
 
   async function submit(): Promise<void> {
     setLoading(true);
@@ -77,6 +107,11 @@ export function ColdStartTab(): JSX.Element {
           title="Target Launch Date"
         />
       </div>
+      <div className="-mt-2">
+        <span className="inline-block border-2 border-black bg-[#FFC900] text-black px-3 py-1 text-[11px] font-black uppercase tracking-widest">
+          Launch Season: {launchSeason}
+        </span>
+      </div>
 
 
       <button onClick={submit} disabled={loading} className="w-full sm:w-auto self-start bg-black text-[#FFC900] brutalist-button hover:bg-[#FFC900] hover:text-black hover:shadow-[4px_4px_0px_0px_rgba(0,0,0,1)] !text-lg !py-4 !px-12">
@@ -106,6 +141,23 @@ export function ColdStartTab(): JSX.Element {
             <div className="flex justify-between items-center px-6 py-4 bg-[#FFC900] border-4 border-black mt-6">
               <span className="text-black font-bold uppercase tracking-widest">Mean Estimation</span>
               <span className="text-black font-black text-2xl">{result.estimate.toFixed(2)} units</span>
+            </div>
+            <div className="border-4 border-black mt-4 bg-white p-4">
+              <p className="text-black font-black uppercase tracking-widest text-xs mb-3">Ordering Horizon View</p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-black">
+                <div className="border-2 border-black px-3 py-2 bg-[#f8fafc]">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-black/70">Per Day</p>
+                  <p className="text-lg font-black">{estimatePerDay.toFixed(2)} units</p>
+                </div>
+                <div className="border-2 border-black px-3 py-2 bg-[#f8fafc]">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-black/70">Per Week</p>
+                  <p className="text-lg font-black">{estimatePerWeek.toFixed(1)} units</p>
+                </div>
+                <div className="border-2 border-black px-3 py-2 bg-[#f8fafc]">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-black/70">Per Month</p>
+                  <p className="text-lg font-black">{estimatePerMonth.toFixed(1)} units</p>
+                </div>
+              </div>
             </div>
           </div>
 
