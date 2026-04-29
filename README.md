@@ -2,14 +2,42 @@
 
 Full-stack demand forecasting and planning workspace built around the M5 dataset. The project combines a FastAPI backend, a Vite React frontend, and forecasting/decision-support endpoints for inventory, cold start, driver analysis, what-if scenarios, and an AI chat assistant.
 
+This app is designed as a planning cockpit for retail demand teams. It helps users inspect forecasted demand, compare it with recent actuals, run pricing and promotion scenarios, estimate demand for new products, and chat with an AI assistant for quick explanations.
+
+## Project Overview
+- The backend serves forecasting, inventory, scenario planning, and chatbot APIs.
+- The frontend provides interactive tabs for forecast exploration, scenario planning, cold start estimates, and the executive dashboard.
+- The ML layer blends LightGBM with Prophet so the system can capture both feature-driven signals and time-series seasonality.
+- The app is tuned for the M5 Walmart demand data model, but the UI and API flow are structured like a general planning tool.
+
 ## What’s Included
-- Forecast generation with prediction bands and feature importance output.
+- Forecast generation with prediction bands, recent-actual comparison, and feature importance output.
 - Inventory alerting for stockout and overstock risk.
 - Executive summary dashboard for SKU/category performance.
 - Driver analysis for category-level explainability.
 - Cold-start estimation for new products.
 - What-if scenario simulation for pricing and demand changes.
 - AI chat support backed by the configured LLM provider.
+
+## Core Features
+
+### Forecasting
+The forecast view shows a 28-day demand projection for a selected item and store. The backend returns point forecasts, confidence bands, seasonality context, and a comparison against the last 28 days of actual demand when enough history is available.
+
+### Prophet and Hybrid Modeling
+Prophet is used alongside LightGBM to better capture seasonal patterns, trend changes, and calendar effects. The result is a hybrid forecast stack that combines statistical time-series behavior with engineered features from the M5 data pipeline.
+
+### What-If Scenarios
+The what-if module simulates pricing and promotion changes across the forecast horizon. Users can test scenarios such as price increases, discounts, and promotional lifts, then see how those decisions affect expected demand and recommended ordering.
+
+### Chatbot / AI Assistant
+The chatbot gives the app a conversational layer. Users can ask questions about forecasts, drivers, inventory risks, or scenario results, and the assistant responds using the configured LLM provider: OpenAI, Anthropic, Groq, or a fallback path when available.
+
+### Cold Start Planning
+The cold start tool estimates demand for a new SKU before enough sales history exists. It uses similar products, category patterns, launch date seasonality, and price context to provide a practical first-order estimate.
+
+### Dashboard and Inventory
+The dashboard summarizes total demand, category movement, and top performers. Inventory alerts flag likely stockouts and overstocks so the app can support day-to-day replenishment decisions.
 
 ## Tech Stack
 - Frontend: React, Vite, TypeScript, Recharts, TailwindCSS.
@@ -67,6 +95,12 @@ Open the frontend at `http://localhost:5173/` and the backend at `http://127.0.0
 - `POST /agent-chat` - AI assistant endpoint.
 - `GET /dashboard/summary` - executive summary metrics.
 - `POST /admin/retrain` - guarded retraining trigger.
+
+## Data Flow
+1. The backend loads the feature store and model artifacts at startup.
+2. The forecast and what-if endpoints generate demand projections from the selected item or category.
+3. The frontend visualizes the forecast line, confidence interval, recent actual history, and seasonality notes.
+4. The chatbot and dashboard reuse the same backend context so the planning view stays consistent across tabs.
 
 ## Validation
 Backend smoke tests:
